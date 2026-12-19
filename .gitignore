@@ -7,3 +7,14 @@ src-tauri/gen/schemas/
 # Scratch scripts and sample responses used while writing the parsers.
 probe/
 *.apk
+
+# Local development notes, tooling and builds
+/.claude/
+/.codex/
+/CLAUDE.md
+/AGENTS.md
+/PLAN.md
+/README.private.md
+*.aab
+/src-tauri/gen/android/.kotlin/
+/docs/README.public.md
