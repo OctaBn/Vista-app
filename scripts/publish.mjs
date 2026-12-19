@@ -14,7 +14,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const REPO = "octavianbanarizatic-hub/Vista-app";
+const REPO = "OctaBn/Vista-app";
 const AUTHOR = ["-c", "user.name=nabo", "-c", "user.email=255198355+octavianbanarizatic-hub@users.noreply.github.com"];
 /** Left out of the public copy. */
 const PRIVATE = ["CLAUDE.md", "PLAN.md", ".claude", "docs/README.public.md"];

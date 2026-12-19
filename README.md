@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/octavianbanarizatic-hub/Vista-app/releases/latest"><b>Download for Android</b></a>
+  <a href="https://github.com/OctaBn/Vista-app/releases/latest"><b>Download for Android</b></a>
   ·
   <a href="#features">Features</a>
   ·
@@ -42,7 +42,7 @@
 
 ## Install
 
-Download the APK from the [latest release](https://github.com/octavianbanarizatic-hub/Vista-app/releases/latest) and open it on your phone (Android 7 or newer; Android asks to allow installing from your browser or file manager the first time). After that, Vista finds new versions by itself: Settings → App → Check for updates.
+Download the APK from the [latest release](https://github.com/OctaBn/Vista-app/releases/latest) and open it on your phone (Android 7 or newer; Android asks to allow installing from your browser or file manager the first time). After that, Vista finds new versions by itself: Settings → App → Check for updates.
 
 ## How it works
 

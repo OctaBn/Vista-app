@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 
-const REPO: &str = "octavianbanarizatic-hub/Vista-app";
+/// The GitHub account was renamed from octavianbanarizatic-hub; GitHub
+/// redirects the old name but hands out release files under this one.
+const REPO: &str = "OctaBn/Vista-app";
 /// How the phone's file in a release ends.
 const ASSET: &str = ".apk";
 
@@ -62,8 +64,8 @@ fn parse_release(json: &Value) -> Option<Release> {
         .iter()
         .find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(ASSET)))?;
     let url = asset["browser_download_url"].as_str()?.to_string();
-    // Only ever download from the release repository itself.
-    if !url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) {
+    // Only ever download from the release repository itself (GitHub names ignore case).
+    if !url.to_ascii_lowercase().starts_with(&format!("https://github.com/{REPO}/releases/download/").to_ascii_lowercase()) {
         return None;
     }
     Some(Release {
@@ -178,7 +180,12 @@ mod tests {
         let r = parse_release(&json).unwrap();
         assert_eq!((r.version.as_str(), r.notes.as_str(), r.size), ("0.5.1", "Fixes", 42));
         assert_eq!((r.url.as_str(), r.sha256.as_deref()), (url.as_str(), Some("abc")));
-        // Files from anywhere else are ignored.
+        // GitHub may write the account name in other case.
+        let lower = json!({ "tag_name": "v1", "assets": [{ "name": "a.apk", "browser_download_url": url.to_lowercase() }] });
+        assert!(parse_release(&lower).is_some());
+        // Files from anywhere else, the account's old name included, are ignored.
+        let old = json!({ "tag_name": "v1", "assets": [{ "name": "a.apk", "browser_download_url": "https://github.com/octavianbanarizatic-hub/Vista-app/releases/download/v1/a.apk" }] });
+        assert_eq!(parse_release(&old), None);
         let elsewhere = json!({ "tag_name": "v9", "assets": [{ "name": "a.apk", "browser_download_url": "https://evil.example/a.apk" }] });
         assert_eq!(parse_release(&elsewhere), None);
     }
