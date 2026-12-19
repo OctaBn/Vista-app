@@ -1,5 +1,6 @@
 //! Everything Vista remembers, in one SQLite file: subscriptions, the feed of
-//! their uploads, watch history (with where you stopped) and Watch later.
+//! their uploads, watch history (with where you stopped), Watch later and
+//! your own playlists.
 //! Videos are stored as JSON next to the columns they are looked up by.
 
 use std::path::Path;
@@ -61,6 +62,18 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         CREATE TABLE IF NOT EXISTS searches (
             query TEXT PRIMARY KEY COLLATE NOCASE,
             at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS my_playlists (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            created INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS my_playlist_videos (
+            playlist_id INTEGER NOT NULL REFERENCES my_playlists (id) ON DELETE CASCADE,
+            video_id TEXT NOT NULL,
+            data TEXT NOT NULL,
+            added INTEGER NOT NULL,
+            PRIMARY KEY (playlist_id, video_id)
         );
         CREATE TABLE IF NOT EXISTS hidden (
             id TEXT PRIMARY KEY,
@@ -337,28 +350,36 @@ pub fn download_remove(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Reads a `downloads` row selected as `data, quality, files, size, done, error`.
+fn download_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Download>> {
+    let Some(video) = from_json(r.get(0)?) else { return Ok(None) };
+    Ok(Some(Download {
+        video,
+        quality: r.get(1)?,
+        files: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+        size: r.get::<_, i64>(3)? as u64,
+        done: r.get(4)?,
+        error: r.get(5)?,
+    }))
+}
+
 pub fn downloads(conn: &Connection) -> rusqlite::Result<Vec<Download>> {
     let mut stmt = conn.prepare("SELECT data, quality, files, size, done, error FROM downloads ORDER BY added DESC")?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get(4)?, r.get(5)?))
-    })?;
-    Ok(rows
-        .filter_map(Result::ok)
-        .filter_map(|(data, quality, files, size, done, error)| {
-            Some(Download {
-                video: from_json(data)?,
-                quality,
-                files: serde_json::from_str(&files).unwrap_or_default(),
-                size: size as u64,
-                done,
-                error,
-            })
-        })
-        .collect())
+    let rows = stmt.query_map([], download_row)?;
+    Ok(rows.filter_map(Result::ok).flatten().collect())
 }
 
 pub fn download(conn: &Connection, id: &str) -> rusqlite::Result<Option<Download>> {
-    Ok(downloads(conn)?.into_iter().find(|d| d.video.id == id))
+    conn.query_row("SELECT data, quality, files, size, done, error FROM downloads WHERE video_id = ?1", [id], download_row)
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Ids still waiting to download, newest first.
+pub fn pending_downloads(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT video_id FROM downloads WHERE done = 0 AND error IS NULL ORDER BY added DESC")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    rows.collect()
 }
 
 // ---- searches --------------------------------------------------------------
@@ -456,6 +477,99 @@ pub fn is_playlist_saved(conn: &Connection, id: &str) -> rusqlite::Result<bool> 
     conn.query_row("SELECT 1 FROM saved_playlists WHERE playlist_id = ?1", [id], |_| Ok(()))
         .optional()
         .map(|r| r.is_some())
+}
+
+// ---- your own playlists --------------------------------------------------
+
+/// A playlist you made in Vista.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MyPlaylist {
+    pub id: i64,
+    pub name: String,
+    pub count: i64,
+    /// The first video's thumbnail.
+    pub thumbnail: Option<String>,
+    /// Whether the video asked about is in it (see [`my_playlists`]).
+    pub has: bool,
+}
+
+/// Longest name kept, in characters.
+const PLAYLIST_NAME_MAX: usize = 100;
+
+fn playlist_name(name: &str) -> Result<String, String> {
+    let name: String = name.trim().chars().take(PLAYLIST_NAME_MAX).collect();
+    if name.is_empty() {
+        return Err("Give the playlist a name.".into());
+    }
+    Ok(name)
+}
+
+/// Newest first. With `video_id`, `has` says which ones hold that video.
+pub fn my_playlists(conn: &Connection, video_id: Option<&str>) -> rusqlite::Result<Vec<MyPlaylist>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.name,
+            (SELECT count(*) FROM my_playlist_videos v WHERE v.playlist_id = p.id),
+            (SELECT data FROM my_playlist_videos v WHERE v.playlist_id = p.id ORDER BY added, rowid LIMIT 1),
+            EXISTS (SELECT 1 FROM my_playlist_videos v WHERE v.playlist_id = p.id AND v.video_id = ?1)
+         FROM my_playlists p ORDER BY p.created DESC, p.id DESC",
+    )?;
+    let rows = stmt.query_map([video_id], |r| {
+        Ok(MyPlaylist {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            count: r.get(2)?,
+            thumbnail: r.get::<_, Option<String>>(3)?.and_then(from_json).map(|v| v.thumbnail),
+            has: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// The playlist and its videos, in the order they were added.
+pub fn my_playlist(conn: &Connection, id: i64) -> rusqlite::Result<Option<(MyPlaylist, Vec<Video>)>> {
+    let Some(p) = my_playlists(conn, None)?.into_iter().find(|p| p.id == id) else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare("SELECT data FROM my_playlist_videos WHERE playlist_id = ?1 ORDER BY added, rowid")?;
+    let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+    let videos = rows.filter_map(Result::ok).filter_map(from_json).collect();
+    Ok(Some((p, videos)))
+}
+
+/// Makes a playlist and returns its id.
+pub fn my_playlist_create(conn: &Connection, name: &str) -> Result<i64, String> {
+    let name = playlist_name(name)?;
+    conn.execute("INSERT INTO my_playlists (name, created) VALUES (?1, ?2)", params![name, now()])
+        .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn my_playlist_rename(conn: &Connection, id: i64, name: &str) -> Result<(), String> {
+    let name = playlist_name(name)?;
+    conn.execute("UPDATE my_playlists SET name = ?1 WHERE id = ?2", params![name, id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Deletes the playlist and its list of videos (not the videos' downloads).
+pub fn my_playlist_delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM my_playlists WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Adds `v` to the end of the playlist, or takes it out. Adding one that's
+/// already in keeps its place.
+pub fn my_playlist_set(conn: &Connection, id: i64, v: &Video, added: bool) -> rusqlite::Result<()> {
+    if added {
+        conn.execute(
+            "INSERT OR IGNORE INTO my_playlist_videos (playlist_id, video_id, data, added) VALUES (?1, ?2, ?3, ?4)",
+            params![id, v.id, to_json(v), now()],
+        )?;
+    } else {
+        conn.execute("DELETE FROM my_playlist_videos WHERE playlist_id = ?1 AND video_id = ?2", params![id, v.id])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -559,6 +673,33 @@ mod tests {
     }
 
     #[test]
+    fn keeps_your_own_playlists() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        assert!(my_playlist_create(&conn, "   ").is_err());
+        let walks = my_playlist_create(&conn, "  Walks ").unwrap();
+        let rain = my_playlist_create(&conn, "Rain").unwrap();
+        let (a, b) = (video("a", "UCa", 0), video("b", "UCa", 0));
+        my_playlist_set(&conn, walks, &b, true).unwrap();
+        my_playlist_set(&conn, walks, &a, true).unwrap();
+        // Adding it again keeps its place.
+        my_playlist_set(&conn, walks, &b, true).unwrap();
+        let (p, videos) = my_playlist(&conn, walks).unwrap().unwrap();
+        assert_eq!((p.name.as_str(), p.count), ("Walks", 2));
+        assert_eq!(videos.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        let lists = my_playlists(&conn, Some("a")).unwrap();
+        assert_eq!(lists.iter().map(|p| (p.id, p.has)).collect::<Vec<_>>(), [(rain, false), (walks, true)]);
+
+        my_playlist_rename(&conn, walks, "Long walks").unwrap();
+        my_playlist_set(&conn, walks, &b, false).unwrap();
+        assert_eq!(my_playlist(&conn, walks).unwrap().unwrap().0.name, "Long walks");
+        assert_eq!(my_playlist(&conn, walks).unwrap().unwrap().1, [a]);
+        my_playlist_delete(&conn, walks).unwrap();
+        assert!(my_playlist(&conn, walks).unwrap().is_none());
+        let left: i64 = conn.query_row("SELECT count(*) FROM my_playlist_videos", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn remembers_searches() {
         let conn = open(Path::new(":memory:")).unwrap();
         search_add(&conn, "cats").unwrap();
@@ -576,5 +717,23 @@ mod tests {
         assert_eq!(searches(&conn, 1000).unwrap().len(), SEARCHES_KEPT as usize);
         searches_clear(&conn).unwrap();
         assert!(searches(&conn, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_one_download() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        for id in ["a", "b", "c"] {
+            download_add(&conn, &video(id, "UCa", 0), 720).unwrap();
+        }
+        download_done(&conn, "a", &["a.mp4".into()], 10).unwrap();
+        download_failed(&conn, "c", "nope").unwrap();
+        let b = download(&conn, "b").unwrap().unwrap();
+        assert_eq!((b.video.id.as_str(), b.quality, b.done), ("b", 720, false));
+        let a = download(&conn, "a").unwrap().unwrap();
+        assert_eq!((a.files, a.size, a.done), (vec!["a.mp4".to_string()], 10, true));
+        assert_eq!(download(&conn, "c").unwrap().unwrap().error.as_deref(), Some("nope"));
+        assert!(download(&conn, "zzz").unwrap().is_none());
+        assert_eq!(pending_downloads(&conn).unwrap(), ["b"]);
+        assert_eq!(downloads(&conn).unwrap().len(), 3);
     }
 }

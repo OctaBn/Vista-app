@@ -64,6 +64,18 @@ class WatchArgs {
     var on: Boolean = false
 }
 
+/** How the downloads are going, for DownloadService's notification; no title when they're done. */
+@InvokeArg
+class DownloadArgs {
+    var title: String? = null
+    /** -1 while it isn't known yet. */
+    var percent: Int = -1
+    var waiting: Int = 0
+    /** Finished and failed since the downloads began. */
+    var finished: Int = 0
+    var failed: Int = 0
+}
+
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")])
 class VistaPlugin(private val activity: Activity) : Plugin(activity) {
     // yt-dlp runs take seconds; commands arrive on the main thread.
@@ -299,6 +311,13 @@ class VistaPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(WatchArgs::class.java)
         NewVideos.watch(activity.applicationContext, args.json, args.on)
         invoke.resolve()
+    }
+
+    /** Keeps Vista running while it downloads (DownloadService). Answers whether Cancel was tapped. */
+    @Command
+    fun downloadStatus(invoke: Invoke) {
+        val args = invoke.parseArgs(DownloadArgs::class.java)
+        invoke.resolve(JSObject().put("cancel", DownloadService.update(activity, args)))
     }
 
     /** Whether Vista may show notifications; Android 13 and newer ask the first time. */

@@ -406,6 +406,10 @@ p {
   filter: brightness(1.2);
 }
 
+.btn:disabled {
+  opacity: 0.4;
+}
+
 .text-btn {
   color: var(--accent-2);
   font-weight: 500;
@@ -792,6 +796,11 @@ p {
   grid-column: 1 / -1;
 }
 
+.list-hint {
+  font-size: 14px;
+  padding: 0 20px 8px;
+}
+
 /* Library's two big buttons: Watch later and Downloads. */
 .tiles {
   display: grid;
@@ -981,6 +990,13 @@ p {
   background: var(--bg);
 }
 
+/* Being dragged down: a card over the page behind. */
+.watch.dragged {
+  border-radius: 16px 16px 0 0;
+  overflow: hidden;
+  box-shadow: 0 -8px 24px rgb(0 0 0 / 0.35);
+}
+
 .player-slot {
   position: relative;
   flex: none;
@@ -1039,7 +1055,8 @@ p {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  /* No stretch at the top: dragging down there shrinks the page into the mini player. */
+  overscroll-behavior: none;
   padding-bottom: 24px;
 }
 
@@ -1489,6 +1506,35 @@ p {
   display: flex;
   gap: 8px;
   margin-top: 10px;
+}
+
+/* Asks for a playlist's name. */
+.name-form {
+  display: flex;
+  gap: 8px;
+  padding: 4px 20px 8px;
+}
+
+.name-form input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  border-radius: 22px;
+  border: 1px solid var(--line-2);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  padding: 0 16px;
+  outline: none;
+}
+
+.name-form input:focus {
+  border-color: var(--accent);
+}
+
+.name-form .btn {
+  height: 44px;
 }
 
 .btn.icon-only {

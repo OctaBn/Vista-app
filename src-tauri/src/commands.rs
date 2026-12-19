@@ -533,6 +533,55 @@ pub fn saved_playlists(state: State<'_, AppState>) -> CmdResult<Vec<youtube::Pla
     db::saved_playlists(&state.db.lock().unwrap()).map_err(err)
 }
 
+/// Your own playlists, newest first. With `video_id`, each says whether it
+/// holds that video.
+#[tauri::command]
+pub fn my_playlists(state: State<'_, AppState>, video_id: Option<String>) -> CmdResult<Vec<db::MyPlaylist>> {
+    db::my_playlists(&state.db.lock().unwrap(), video_id.as_deref()).map_err(err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyPlaylistView {
+    playlist: db::MyPlaylist,
+    videos: Vec<Video>,
+}
+
+#[tauri::command]
+pub fn my_playlist(state: State<'_, AppState>, id: i64) -> CmdResult<MyPlaylistView> {
+    let (playlist, videos) = db::my_playlist(&state.db.lock().unwrap(), id)
+        .map_err(err)?
+        .ok_or("This playlist was deleted.")?;
+    Ok(MyPlaylistView { playlist, videos })
+}
+
+/// Makes a playlist, with `video` in it if there is one. Returns its id.
+#[tauri::command]
+pub fn my_playlist_create(state: State<'_, AppState>, name: String, video: Option<Video>) -> CmdResult<i64> {
+    let conn = state.db.lock().unwrap();
+    let id = db::my_playlist_create(&conn, &name)?;
+    if let Some(v) = video {
+        db::my_playlist_set(&conn, id, &v, true).map_err(err)?;
+    }
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn my_playlist_rename(state: State<'_, AppState>, id: i64, name: String) -> CmdResult<()> {
+    db::my_playlist_rename(&state.db.lock().unwrap(), id, &name)
+}
+
+#[tauri::command]
+pub fn my_playlist_delete(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    db::my_playlist_delete(&state.db.lock().unwrap(), id).map_err(err)
+}
+
+/// Adds `video` to playlist `id`, or takes it out.
+#[tauri::command]
+pub fn my_playlist_set(state: State<'_, AppState>, id: i64, video: Video, added: bool) -> CmdResult<()> {
+    db::my_playlist_set(&state.db.lock().unwrap(), id, &video, added).map_err(err)
+}
+
 /// What a YouTube link (or text with one in it) points at.
 #[tauri::command]
 pub async fn resolve_link(state: State<'_, AppState>, text: String) -> CmdResult<youtube::Link> {
@@ -556,15 +605,34 @@ pub struct DownloadItem {
 pub fn downloads_list(state: State<'_, AppState>) -> CmdResult<Vec<DownloadItem>> {
     let current = state.downloads.current();
     let list = db::downloads(&state.db.lock().unwrap()).map_err(err)?;
-    Ok(list
-        .into_iter()
-        .map(|d| DownloadItem {
-            active: current.as_deref() == Some(&d.video.id),
-            thumb: state.downloads.thumbnail(&d.video.id).exists(),
-            missing: d.done && state.downloads.files(&d).is_none(),
-            download: d,
-        })
-        .collect())
+    Ok(list.into_iter().map(|d| download_item(&state, current.as_deref(), d)).collect())
+}
+
+fn download_item(state: &AppState, current: Option<&str>, d: db::Download) -> DownloadItem {
+    DownloadItem {
+        active: current == Some(&d.video.id),
+        thumb: state.downloads.thumbnail(&d.video.id).exists(),
+        missing: d.done && state.downloads.files(&d).is_none(),
+        download: d,
+    }
+}
+
+#[derive(Serialize)]
+pub struct VideoStatus {
+    later: bool,
+    download: Option<DownloadItem>,
+}
+
+/// Whether one video is in Watch later and downloaded, for its menu and the
+/// watch page's chip; checks only that video's files.
+#[tauri::command]
+pub fn video_status(state: State<'_, AppState>, id: String) -> CmdResult<VideoStatus> {
+    let conn = state.db.lock().unwrap();
+    let later = db::is_later(&conn, &id).map_err(err)?;
+    let saved = db::download(&conn, &id).map_err(err)?;
+    drop(conn);
+    let current = state.downloads.current();
+    Ok(VideoStatus { later, download: saved.map(|d| download_item(&state, current.as_deref(), d)) })
 }
 
 /// Queues `video` for offline watching at `quality` (a height like 720).
@@ -820,12 +888,19 @@ pub fn spawn_complete_subscriptions(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn history(state: State<'_, AppState>, add: Option<Video>) -> CmdResult<Vec<db::Watched>> {
+pub fn history(state: State<'_, AppState>) -> CmdResult<Vec<db::Watched>> {
+    db::history(&state.db.lock().unwrap(), 500).map_err(err)
+}
+
+/// Adds `video` to history and returns where it was left off, if anywhere.
+#[tauri::command]
+pub fn history_add(state: State<'_, AppState>, video: Video) -> CmdResult<Option<Position>> {
     let conn = state.db.lock().unwrap();
-    if let Some(v) = add {
-        db::history_add(&conn, &v).map_err(err)?;
-    }
-    db::history(&conn, 500).map_err(err)
+    db::history_add(&conn, &video).map_err(err)?;
+    Ok(db::positions(&conn, std::slice::from_ref(&video.id))
+        .map_err(err)?
+        .pop()
+        .map(|(_, position, duration)| Position { position, duration }))
 }
 
 #[tauri::command]

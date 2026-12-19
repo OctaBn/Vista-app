@@ -16,7 +16,10 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Rational
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.widget.FrameLayout
@@ -47,6 +50,8 @@ import androidx.media3.ui.PlayerView
 import app.tauri.annotation.InvokeArg
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.max
 
 @InvokeArg
 class Segment {
@@ -77,18 +82,86 @@ class CommandArgs {
     var value: Double? = null
 }
 
-/** Keeps a 16:9 shape across the top of the page, or fills the screen. */
+/**
+ * Keeps a 16:9 shape across the top of the page, or fills the screen. Unless
+ * it fills the screen, dragging it down moves it with the finger ([onDrag],
+ * in pixels) and letting go calls [onDragEnd]: true when it went far or fast
+ * enough to shrink into the mini player. Taps and sideways moves still reach
+ * the player's controls.
+ */
 class PlayerBox(context: Context) : FrameLayout(context) {
     var filled = false
         set(value) {
             field = value
             requestLayout()
         }
+    var onDrag: ((Float) -> Unit)? = null
+    var onDragEnd: ((Boolean) -> Unit)? = null
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+    private var velocity: VelocityTracker? = null
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (filled) return super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         val width = MeasureSpec.getSize(widthMeasureSpec)
         super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(width * 9 / 16, MeasureSpec.EXACTLY))
+    }
+
+    /** The box moves with the finger, so speeds are measured on the screen. */
+    private fun track(e: MotionEvent) {
+        val onScreen = MotionEvent.obtain(e)
+        onScreen.setLocation(e.rawX, e.rawY)
+        velocity?.addMovement(onScreen)
+        onScreen.recycle()
+    }
+
+    override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+        if (filled) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = e.rawX
+                downY = e.rawY
+                dragging = false
+                velocity?.recycle()
+                velocity = VelocityTracker.obtain()
+                track(e)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                track(e)
+                val dx = e.rawX - downX
+                val dy = e.rawY - downY
+                if (dy > slop && dy > abs(dx) * 1.5f) {
+                    dragging = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+            }
+        }
+        return dragging
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (!dragging) return super.onTouchEvent(e)
+        track(e)
+        val dy = max(0f, e.rawY - downY)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                translationY = dy
+                onDrag?.invoke(dy)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                velocity?.computeCurrentVelocity(1000)
+                val speed = velocity?.yVelocity ?: 0f
+                velocity?.recycle()
+                velocity = null
+                dragging = false
+                // A fifth of the screen, or a flick downward.
+                val far = dy > rootView.height * 0.2f || speed > 600 * resources.displayMetrics.density
+                onDragEnd?.invoke(e.actionMasked == MotionEvent.ACTION_UP && far)
+            }
+        }
+        return true
     }
 }
 
@@ -124,6 +197,8 @@ object VideoPlayer {
     private var leftPipAt = 0L
     private var backgroundPlay = true
     private var pipAllowed = true
+    /** When a drag last ended, so a late "drag" from the page can't pull the box back. */
+    private var slidAt = 0L
 
     fun attach(activity: Activity, webView: WebView) {
         val owner = activity as? ComponentActivity ?: return
@@ -141,6 +216,13 @@ object VideoPlayer {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            // The page follows the drag, in its own pixels, and shrinks into
+            // the mini player (hiding the box) when it went far enough.
+            onDrag = { y -> emit("drag", JSONObject().put("y", y / resources.displayMetrics.density)) }
+            onDragEnd = { away ->
+                slide(away)
+                emit("dragEnd", JSONObject().put("minimize", away))
+            }
         }
         val content = owner.findViewById<ViewGroup>(android.R.id.content)
         content.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
@@ -289,6 +371,13 @@ object VideoPlayer {
                 updatePip()
             }
             "fullscreen" -> setFullscreen(value != 0.0)
+            // The page is being dragged down by this many of its pixels.
+            "drag" -> if (value != null && SystemClock.uptimeMillis() - slidAt > 300) {
+                box.animate().cancel()
+                box.translationY = (value * box.resources.displayMetrics.density).toFloat()
+            }
+            // The page's drag ended: 1 slides the box away, 0 back up.
+            "dragEnd" -> slide(value != 0.0)
             // Seconds until pausing; 0 cancels.
             "sleep" -> {
                 main.removeCallbacks(sleep)
@@ -299,8 +388,16 @@ object VideoPlayer {
 
     private fun setShown(on: Boolean) {
         shown = on
+        box.animate().cancel()
+        box.translationY = 0f
         box.visibility = if (on) View.VISIBLE else View.GONE
         updatePip()
+    }
+
+    /** Ends a drag: slides the box off the bottom (the page then hides it) or back into place. */
+    private fun slide(away: Boolean) {
+        slidAt = SystemClock.uptimeMillis()
+        box.animate().translationY(if (away) box.rootView.height.toFloat() else 0f).setDuration(180).start()
     }
 
     fun setFullscreen(on: Boolean) {

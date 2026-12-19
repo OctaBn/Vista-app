@@ -26,6 +26,7 @@
 - SponsorBlock skips sponsors, intros and the like, as you choose.
 - Dislike counts from Return YouTube Dislike.
 - Chapters, comments, a queue with autoplay, speed and quality, and a sleep timer.
+- Drag the video down to shrink it into the mini player and keep browsing, as in YouTube.
 - Videos start in a few seconds, and sooner when Vista got them ready ahead.
 
 **Finding videos**
@@ -35,7 +36,7 @@
 
 **Your stuff**
 - Subscriptions without an account, or imported from Google Takeout, with notifications for new videos.
-- Watch later, playlists, history with where you stopped, and downloads for watching offline.
+- Watch later, your own playlists and saved YouTube ones, history with where you stopped, and downloads for watching offline that keep going with Vista closed.
 - A backup every week in Downloads → Vista backups, and restore any time.
 - Updates itself from this repository's releases.
 

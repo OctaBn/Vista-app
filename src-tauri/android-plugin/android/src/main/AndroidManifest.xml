@@ -4,6 +4,8 @@
     <!-- Keep playing with the screen off (PlaybackService). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Downloads keep going with Vista in the background or closed (DownloadService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Keeps the processor and Wi-Fi awake while streaming with the screen off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Whether the connection is metered (prepare fewer videos, download on Wi-Fi). -->
@@ -22,5 +24,9 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+        <service
+            android:name="dev.vista.android.DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

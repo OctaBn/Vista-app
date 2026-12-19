@@ -9,6 +9,7 @@ import {
   type AppRelease,
   type DownloadItem,
   type Hidden,
+  type MyPlaylist,
   type PlayInfo,
   type Playlist,
   type Video,
@@ -195,6 +196,27 @@ function confirmSheet(title: string, label: string, run: () => void) {
   ]);
 }
 
+/** A sheet asking for a name, with `initial` filled in and selected. */
+function nameSheet(title: string, initial: string, button: string, run: (name: string) => Promise<void>) {
+  sheet(title, []);
+  const form = el(`
+    <form class="name-form">
+      <input maxlength="100" placeholder="Name" enterkeyhint="done" autocomplete="off" />
+      <button class="btn primary">${esc(button)}</button>
+    </form>`);
+  const input = form.querySelector("input")!;
+  input.value = initial;
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!input.value.trim()) return input.focus();
+    closeSheet();
+    run(input.value).catch((err) => toast(message(err)));
+  });
+  sheetRoot.querySelector(".sheet-items")!.replaceWith(form);
+  input.focus();
+  input.select();
+}
+
 // ---- video cards -----------------------------------------------------------
 
 function badge(v: Video): string {
@@ -315,9 +337,9 @@ async function downloadLater() {
 }
 
 async function videoMenu(v: Video, extra: SheetItem[] = []) {
-  const [later, downloads] = await Promise.all([api.later().catch(() => [] as Video[]), api.downloads().catch(() => [])]);
-  const saved = later.some((x) => x.id === v.id);
-  const downloaded = downloads.some((d) => d.video.id === v.id);
+  const status = await api.videoStatus(v.id).catch(() => null);
+  const saved = !!status?.later;
+  const downloaded = !!status?.download;
   sheet(v.title, [
     ...(current ? [{ label: "Play next", icon: "playNext" as IconName, run: () => queueAdd(v, true) }] : []),
     { label: "Add to queue", icon: "addQueue", run: () => queueAdd(v, false) },
@@ -326,6 +348,7 @@ async function videoMenu(v: Video, extra: SheetItem[] = []) {
       icon: "later",
       run: () => void setLater(v, !saved),
     },
+    { label: "Save to playlist", icon: "playlist", run: () => void playlistPicker(v) },
     downloaded
       ? { label: "Remove download", icon: "delete", run: () => void removeDownload(v) }
       : { label: "Download", icon: "download", hint: `${settings.downloadQuality}p, for watching offline`, run: () => void download(v) },
@@ -663,6 +686,7 @@ type Route =
   | { kind: "search"; query: string }
   | { kind: "channel"; id: string; channel?: Channel }
   | { kind: "playlist"; id: string; playlist?: Playlist }
+  | { kind: "mine"; id: number; name?: string }
   | { kind: "downloads" }
   | { kind: "history" }
   | { kind: "later" }
@@ -689,7 +713,13 @@ const TITLES: Partial<Record<Route["kind"], string>> = {
 function drawTopbar() {
   const route = top().route;
   const title =
-    route.kind === "channel" ? route.channel?.name ?? "" : route.kind === "playlist" ? route.playlist?.title ?? "Playlist" : TITLES[route.kind] ?? "";
+    route.kind === "channel"
+      ? route.channel?.name ?? ""
+      : route.kind === "playlist"
+        ? route.playlist?.title ?? "Playlist"
+        : route.kind === "mine"
+          ? route.name ?? "Playlist"
+          : TITLES[route.kind] ?? "";
   const searching = route.kind === "search" || !$("#search-form").hidden;
   $("#back").hidden = stack.length < 2 && !searching;
   $(".topbar").classList.toggle("with-back", !$("#back").hidden);
@@ -716,6 +746,8 @@ function render(route: Route): HTMLElement {
       return renderChannel(route.id, route.channel);
     case "playlist":
       return renderPlaylist(route.id, route.playlist);
+    case "mine":
+      return renderMine(route.id);
     case "downloads":
       return renderDownloads();
     case "history":
@@ -844,7 +876,8 @@ function drawSearchPanel() {
       head.querySelector("button")!.addEventListener("click", () =>
         confirmSheet("Clear your search history?", "Clear searches", async () => {
           await api.searchesClear().catch((e) => toast(message(e)));
-          drawSearchPanel();
+          // Tapping the sheet may have closed the search already.
+          if (!searchForm.hidden) drawSearchPanel();
         }),
       );
       const rows = recent.map((q) => {
@@ -884,6 +917,9 @@ function drawSearchPanel() {
 
 searchInput.addEventListener("input", drawSearchPanel);
 searchInput.addEventListener("focus", () => searchPanel.hidden && drawSearchPanel());
+// Tapping the panel keeps the box focused: losing focus while it's empty
+// closes the search, which would swallow taps on Remove and Clear all.
+for (const type of ["pointerdown", "mousedown"]) searchPanel.addEventListener(type, (e) => e.preventDefault());
 
 searchForm.addEventListener("submit", (e) => {
   e.preventDefault();
@@ -1412,6 +1448,158 @@ function renderPlaylist(id: string, known?: Playlist): HTMLElement {
   return page;
 }
 
+// ---- your own playlists ----------------------------------------------------
+
+function nVideos(n: number): string {
+  return `${n} video${n === 1 ? "" : "s"}`;
+}
+
+/** Redraws the pages that show your playlists after one changes. */
+function playlistsChanged() {
+  for (const entry of stack) {
+    if (entry.route.kind !== "library" && entry.route.kind !== "mine") continue;
+    if (entry === top()) refresh();
+    else entry.el = render(entry.route);
+  }
+}
+
+/** "Save to playlist": your playlists, ticked where `v` already is, and New playlist. */
+async function playlistPicker(v: Video) {
+  const lists = await api.myPlaylists(v.id).catch(() => [] as MyPlaylist[]);
+  const set = async (p: MyPlaylist) => {
+    try {
+      await api.myPlaylistSet(p.id, v, !p.has);
+      toast(p.has ? `Removed from ${p.name}` : `Saved to ${p.name}`);
+      playlistsChanged();
+    } catch (e) {
+      toast(message(e));
+    }
+  };
+  sheet("Save to playlist", [
+    {
+      label: "New playlist",
+      icon: "add",
+      run: () =>
+        nameSheet("New playlist", "", "Create", async (name) => {
+          await api.myPlaylistCreate(name, v);
+          toast(`Saved to ${name.trim()}`);
+          playlistsChanged();
+        }),
+    },
+    ...lists.map((p) => ({ label: p.name, icon: "playlist" as IconName, hint: nVideos(p.count), checked: p.has, run: () => void set(p) })),
+  ]);
+}
+
+function myPlaylistRow(p: MyPlaylist): HTMLElement {
+  const row = el(`
+    <div class="playlist-item">
+      <div class="thumb stack">${p.thumbnail ? `<img loading="lazy" alt="" src="${esc(p.thumbnail)}" />` : ""}<span class="badge">${icon("playlist")}${p.count}</span></div>
+      <div class="channel-text"><b>${esc(p.name)}</b><small>${nVideos(p.count)}</small></div>
+    </div>`);
+  row.addEventListener("click", () => navigate({ kind: "mine", id: p.id, name: p.name }));
+  return row;
+}
+
+function newPlaylist() {
+  nameSheet("New playlist", "", "Create", async (name) => {
+    const id = await api.myPlaylistCreate(name);
+    playlistsChanged();
+    navigate({ kind: "mine", id, name: name.trim() });
+  });
+}
+
+/** One of your own playlists: play it, download it, rename or delete it. */
+function renderMine(id: number): HTMLElement {
+  const page = el(`<div class="page"><div class="playlist-head">${spinner()}</div><div class="list compact-list"></div></div>`);
+  const head = page.querySelector<HTMLElement>(".playlist-head")!;
+  const list = page.querySelector<HTMLElement>(".list")!;
+  void api.myPlaylist(id).then(
+    ({ playlist: p, videos }) => {
+      const route = top().route;
+      if (route.kind === "mine" && route.id === id && route.name !== p.name) {
+        route.name = p.name;
+        drawTopbar();
+      }
+      head.replaceChildren(
+        el(`
+          <div class="playlist-hero">
+            ${p.thumbnail ? `<img class="hero-thumb" alt="" src="${esc(sharpThumb(p.thumbnail))}" />` : ""}
+            <h2>${esc(p.name)}</h2>
+            <p class="muted">${nVideos(p.count)}</p>
+            <div class="hero-actions">
+              <button class="btn primary" data-icon="play">Play all</button>
+              <button class="btn" data-icon="shuffle">Shuffle</button>
+              <button class="btn icon-only" title="Download all" data-icon="download"></button>
+              <button class="btn icon-only" title="More" data-icon="more"></button>
+            </div>
+          </div>`),
+      );
+      const [all, mix, save, more] = head.querySelectorAll("button");
+      all.disabled = mix.disabled = save.disabled = !videos.length;
+      all.addEventListener("click", () => playAll(videos, false));
+      mix.addEventListener("click", () => playAll(videos, true));
+      save.addEventListener("click", () => void downloadAll(videos));
+      more.addEventListener("click", () =>
+        sheet(p.name, [
+          {
+            label: "Rename",
+            icon: "edit",
+            run: () =>
+              nameSheet("Rename playlist", p.name, "Rename", async (name) => {
+                await api.myPlaylistRename(id, name);
+                playlistsChanged();
+              }),
+          },
+          {
+            label: "Delete playlist",
+            icon: "delete",
+            danger: true,
+            hint: "Downloaded videos stay downloaded",
+            run: () =>
+              confirmSheet(`Delete ${p.name}?`, "Delete playlist", async () => {
+                try {
+                  await api.myPlaylistDelete(id);
+                  toast("Playlist deleted");
+                  back();
+                  playlistsChanged();
+                } catch (e) {
+                  toast(message(e));
+                }
+              }),
+          },
+        ]),
+      );
+      if (!videos.length) {
+        list.append(el(`<div class="empty"><p>Nothing here yet. Add videos with "Save to playlist" in their ⋮ menu.</p></div>`));
+        return;
+      }
+      for (const v of videos) {
+        const remove: SheetItem = {
+          label: "Remove from this playlist",
+          icon: "delete",
+          run: async () => {
+            await api.myPlaylistSet(id, v, false).catch((e) => toast(message(e)));
+            playlistsChanged();
+          },
+        };
+        list.append(videoCard(v, { compact: true, extra: [remove] }));
+      }
+      void markProgress(list, videos);
+    },
+    (e) => head.replaceChildren(errorBox(message(e), refresh)),
+  );
+  return page;
+}
+
+/** Downloads the ones of `videos` that aren't downloaded yet. */
+async function downloadAll(videos: Video[]) {
+  const have = new Set((await api.downloads().catch(() => [] as DownloadItem[])).map((d) => d.video.id));
+  const missing = videos.filter((v) => !have.has(v.id) && !v.live);
+  if (!missing.length) return toast("All of these are downloaded already");
+  for (const v of missing) await api.downloadAdd(v, settings.downloadQuality).catch(() => {});
+  toast(`Downloading ${nVideos(missing.length)}… see Library → Downloads`);
+}
+
 // ---- shared links ----------------------------------------------------------
 
 /** Opens a YouTube link: shared to Vista, tapped elsewhere, or pasted into search. */
@@ -1464,8 +1652,10 @@ function renderLibrary(): HTMLElement {
         <button class="tile" data-go="later">${icon("later")}<span><b>Watch later</b><small id="lib-later"></small></span></button>
         <button class="tile" data-go="downloads">${icon("download")}<span><b>Downloads</b><small id="lib-downloads"></small></span></button>
       </div>
+      <div class="section-head"><h2 class="section">Your playlists</h2><button class="text-btn" id="lib-new">New playlist</button></div>
+      <div class="channels" id="lib-mine"></div>
       <div id="lib-playlists" hidden>
-        <h2 class="section">Playlists</h2>
+        <h2 class="section">Saved playlists</h2>
         <div class="channels"></div>
       </div>
       <div class="menu-list">
@@ -1491,6 +1681,14 @@ function renderLibrary(): HTMLElement {
   const videos = (n: number) => `${n} video${n === 1 ? "" : "s"}`;
   void api.later().then(
     (l) => (page.querySelector("#lib-later")!.textContent = videos(l.length)),
+    (e) => toast(message(e)),
+  );
+  page.querySelector("#lib-new")!.addEventListener("click", newPlaylist);
+  void api.myPlaylists().then(
+    (lists) =>
+      page
+        .querySelector("#lib-mine")!
+        .replaceChildren(...(lists.length ? lists.map(myPlaylistRow) : [el(`<p class="muted list-hint">Make one with New playlist, or from a video's ⋮ menu.</p>`)])),
     (e) => toast(message(e)),
   );
   void api.savedPlaylists().then((lists) => {
@@ -2015,10 +2213,9 @@ async function openVideo(v: Video, startAt?: number) {
   expandWatch();
   watchBody.scrollTop = 0;
   drawWatch(v);
-  void api.history(v).catch(() => {});
   let start = 0;
   try {
-    const p = (await api.positions([v.id]))[v.id];
+    const p = await api.historyAdd(v);
     const duration = p?.duration ?? v.duration;
     if (p && p.position > 5 && (!duration || p.position < duration - 15)) start = p.position;
   } catch {
@@ -2072,6 +2269,7 @@ function drawWatch(v: Video) {
           <button class="chip" id="chip-like" data-icon="like"><span>…</span></button>
           <button class="chip" id="chip-dislike" data-icon="dislike"><span>…</span></button>
           <button class="chip" id="chip-save" data-icon="later"><span>Watch later</span></button>
+          <button class="chip" id="chip-playlist" data-icon="playlist"><span>Save</span></button>
           <button class="chip" id="chip-download" data-icon="download"><span>Download</span></button>
           <button class="chip" id="chip-quality" data-icon="quality" hidden><span></span></button>
           <button class="chip" id="chip-speed" data-icon="speed"><span>1×</span></button>
@@ -2099,6 +2297,7 @@ function drawWatch(v: Video) {
   });
   $("#chip-speed span").textContent = `${player.state.rate}×`;
   $("#chip-save").addEventListener("click", () => current && void setLater(current.video, !current.saved));
+  $("#chip-playlist").addEventListener("click", () => current && void playlistPicker(current.video));
   $("#chip-share").addEventListener("click", () => current && shareSheet(current.video));
   $("#chip-sleep").addEventListener("click", sleepSheet);
   drawSleepChip();
@@ -2215,7 +2414,7 @@ watchBody.addEventListener("click", (e) => {
 });
 
 async function drawDownloadChip(id: string) {
-  const d = (await api.downloads().catch(() => [] as DownloadItem[])).find((x) => x.video.id === id);
+  const d = (await api.videoStatus(id).catch(() => null))?.download;
   const chip = document.querySelector<HTMLElement>("#chip-download");
   if (!chip || current?.video.id !== id) return;
   const [name, label] = !d ? (["download", "Download"] as const) : d.done && !d.missing ? (["downloaded", "Downloaded"] as const) : (["download", d.error ? "Retry download" : "Downloading…"] as const);
@@ -2224,7 +2423,7 @@ async function drawDownloadChip(id: string) {
 }
 
 async function downloadChip(v: Video) {
-  const d = (await api.downloads().catch(() => [] as DownloadItem[])).find((x) => x.video.id === v.id);
+  const d = (await api.videoStatus(v.id).catch(() => null))?.download;
   if (!d || d.error || d.missing) return void download(v);
   confirmSheet(d.done ? "Remove this download?" : "Stop this download?", d.done ? "Remove download" : "Stop download", () => void removeDownload(v));
 }
@@ -2412,6 +2611,12 @@ player.on((e) => {
       }
       break;
     }
+    case "drag":
+      if (watchOpen) dragWatch(e.y);
+      break;
+    case "dragEnd":
+      if (watchOpen) endWatchDrag(e.minimize);
+      break;
   }
 });
 
@@ -2422,6 +2627,96 @@ $("#mini").addEventListener("click", (e) => {
   else if (target.closest("#mini-close")) closeVideo();
   else expandWatch();
 });
+
+// ---- dragging the player (as in YouTube) -----------------------------------
+
+/** Share of the window's height the watch page has to be dragged down to shrink into the mini player. */
+const DRAG_MINIMIZE = 0.2;
+
+/** Moves the watch page down by `y` px while it's dragged, showing the page behind. */
+function dragWatch(y: number) {
+  watchEl.style.transition = "";
+  watchEl.style.transform = y > 0 ? `translateY(${y}px)` : "";
+  watchEl.classList.toggle("dragged", y > 0);
+}
+
+/** Lets go of the watch page: it slides down into the mini player, or back up. */
+function endWatchDrag(minimize: boolean) {
+  watchEl.style.transition = "transform 0.18s ease-out";
+  watchEl.style.transform = minimize ? `translateY(${window.innerHeight}px)` : "";
+  window.setTimeout(() => {
+    if (minimize) minimizeWatch();
+    watchEl.style.transition = "";
+    watchEl.style.transform = "";
+    watchEl.classList.remove("dragged");
+  }, 180);
+}
+
+// Dragging the watch page down from its top shrinks it into the mini player.
+// On phones the video itself is the native player, which handles its own
+// drags and reports them as "drag" and "dragEnd" events.
+{
+  let x0 = 0;
+  let y0 = 0;
+  let dy = 0;
+  let speed = 0;
+  let last = { y: 0, t: 0 };
+  let mode: "" | "drag" | "scroll" | "off" = "off";
+  watchEl.addEventListener(
+    "touchstart",
+    (e) => {
+      const target = e.target as HTMLElement;
+      mode = !commentsPanel && target.closest("#watch-body, #player-slot") && watchBody.scrollTop <= 0 ? "" : "off";
+      x0 = e.touches[0].clientX;
+      y0 = e.touches[0].clientY;
+      dy = 0;
+      speed = 0;
+      last = { y: y0, t: e.timeStamp };
+    },
+    { passive: true },
+  );
+  watchEl.addEventListener(
+    "touchmove",
+    (e) => {
+      if (mode === "off" || mode === "scroll") return;
+      const { clientX, clientY } = e.touches[0];
+      if (!mode) {
+        const x = clientX - x0;
+        const y = clientY - y0;
+        if (Math.abs(x) < 12 && Math.abs(y) < 12) return;
+        // Only a clearly downward move from the top counts; anything else scrolls.
+        mode = y > 0 && y > Math.abs(x) * 1.5 && watchBody.scrollTop <= 0 ? "drag" : "scroll";
+        if (mode === "scroll") return;
+      }
+      dy = Math.max(0, clientY - y0);
+      if (e.timeStamp > last.t) speed = (clientY - last.y) / (e.timeStamp - last.t);
+      last = { y: clientY, t: e.timeStamp };
+      dragWatch(dy);
+      player.drag(dy);
+    },
+    { passive: true },
+  );
+  const end = (e: TouchEvent) => {
+    if (mode !== "drag") return;
+    mode = "off";
+    // A fifth of the window, or a flick downward (px per ms).
+    const minimize = e.type === "touchend" && (dy > window.innerHeight * DRAG_MINIMIZE || speed > 0.6);
+    endWatchDrag(minimize);
+    player.dragEnd(minimize);
+  };
+  watchEl.addEventListener("touchend", end);
+  watchEl.addEventListener("touchcancel", end);
+}
+
+// Swiping the mini player up opens the video again (tapping it does too).
+{
+  let y0: number | null = null;
+  miniEl.addEventListener("touchstart", (e) => (y0 = e.touches[0].clientY), { passive: true });
+  miniEl.addEventListener("touchend", (e) => {
+    if (y0 !== null && y0 - e.changedTouches[0].clientY > 30) expandWatch();
+    y0 = null;
+  });
+}
 
 // ---- startup ---------------------------------------------------------------
 

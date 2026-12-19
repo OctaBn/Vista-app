@@ -22,7 +22,10 @@ export type PlayerEvent =
   | { type: "skip"; category: string }
   | { type: "error"; message: string; code?: string; position: number }
   | { type: "fullscreen"; on: boolean }
-  | { type: "pip"; on: boolean };
+  | { type: "pip"; on: boolean }
+  // Phones: the native player is being dragged down (`y` in page pixels), or was let go.
+  | { type: "drag"; y: number }
+  | { type: "dragEnd"; minimize: boolean };
 
 type Listener = (e: PlayerEvent) => void;
 
@@ -149,6 +152,26 @@ class Player {
   /** Android: shows or hides the native player over the page. */
   setVisible(on: boolean) {
     if (isAndroid) void api.playerCommand(on ? "show" : "hide");
+  }
+
+  private dragY: number | null = null;
+
+  /** Android: moves the native player down with the watch page while it's dragged, once a frame. */
+  drag(y: number) {
+    if (!isAndroid) return;
+    const waiting = this.dragY !== null;
+    this.dragY = y;
+    if (waiting) return;
+    requestAnimationFrame(() => {
+      if (this.dragY !== null) void api.playerCommand("drag", this.dragY);
+      this.dragY = null;
+    });
+  }
+
+  /** Android: the drag ended; slides the native player away or back into place. */
+  dragEnd(minimize: boolean) {
+    this.dragY = null;
+    if (isAndroid) void api.playerCommand("dragEnd", minimize ? 1 : 0);
   }
 
   stop() {

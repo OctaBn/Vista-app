@@ -40,6 +40,17 @@ export interface Playlist {
   thumbnail?: string | null;
 }
 
+/** A playlist you made in Vista. */
+export interface MyPlaylist {
+  id: number;
+  name: string;
+  count: number;
+  /** The first video's thumbnail. */
+  thumbnail: string | null;
+  /** Whether the video asked about is in it. */
+  has: boolean;
+}
+
 export interface SearchResults {
   channels: Channel[];
   playlists: Playlist[];
@@ -187,7 +198,7 @@ export interface YtdlpStatus {
   version: string | null;
 }
 
-export type PlayerCommand = "play" | "pause" | "seek" | "rate" | "show" | "hide" | "stop" | "background" | "pip" | "fullscreen" | "sleep";
+export type PlayerCommand = "play" | "pause" | "seek" | "rate" | "show" | "hide" | "stop" | "background" | "pip" | "fullscreen" | "sleep" | "drag" | "dragEnd";
 
 export const api = {
   ytdlpStatus: () => invoke<YtdlpStatus>("ytdlp_status"),
@@ -220,8 +231,16 @@ export const api = {
   playlist: (id: string) => invoke<PlaylistView>("playlist", { id }),
   playlistSave: (playlist: Playlist, saved: boolean) => invoke<void>("playlist_save", { playlist, saved }),
   savedPlaylists: () => invoke<Playlist[]>("saved_playlists"),
+  myPlaylists: (videoId?: string) => invoke<MyPlaylist[]>("my_playlists", { videoId }),
+  myPlaylist: (id: number) => invoke<{ playlist: MyPlaylist; videos: Video[] }>("my_playlist", { id }),
+  myPlaylistCreate: (name: string, video?: Video) => invoke<number>("my_playlist_create", { name, video }),
+  myPlaylistRename: (id: number, name: string) => invoke<void>("my_playlist_rename", { id, name }),
+  myPlaylistDelete: (id: number) => invoke<void>("my_playlist_delete", { id }),
+  myPlaylistSet: (id: number, video: Video, added: boolean) => invoke<void>("my_playlist_set", { id, video, added }),
   resolveLink: (text: string) => invoke<Link>("resolve_link", { text }),
   downloads: () => invoke<DownloadItem[]>("downloads_list"),
+  /** One video's Watch later and download state. */
+  videoStatus: (id: string) => invoke<{ later: boolean; download: DownloadItem | null }>("video_status", { id }),
   downloadAdd: (video: Video, quality: number) => invoke<void>("download_add", { video, quality }),
   downloadRemove: (id: string) => invoke<void>("download_remove", { id }),
   feed: (refresh: boolean, shorts: boolean) => invoke<Feed>("feed", { refresh, shorts }),
@@ -235,7 +254,9 @@ export const api = {
   subscriptions: () => invoke<Channel[]>("subscriptions"),
   subscribe: (channel: Channel, on: boolean) => invoke<void>("subscribe", { channel, on }),
   importSubscriptions: (csv: string) => invoke<{ found: number; added: number }>("import_subscriptions", { csv }),
-  history: (add?: Video) => invoke<Watched[]>("history", { add }),
+  history: () => invoke<Watched[]>("history"),
+  /** Adds `video` to history; returns where it was left off. */
+  historyAdd: (video: Video) => invoke<{ position: number; duration: number | null } | null>("history_add", { video }),
   historyProgress: (id: string, position: number, duration: number | null) =>
     invoke<void>("history_progress", { id, position, duration }),
   historyRemove: (id?: string) => invoke<void>("history_remove", { id }),

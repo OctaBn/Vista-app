@@ -3,8 +3,10 @@
 //! since the player plays them together anyway (no merging needed); the
 //! desktop test build saves the 360p file that has both.
 //!
-//! A download that stops halfway (no network, the app closed) carries on
-//! from where it stopped the next time.
+//! On Android a notification (DownloadService.kt) keeps the app running while
+//! anything is downloading, so it goes on with the screen off or the app
+//! closed. A download that stops halfway anyway (no network, Android ended
+//! the app) carries on from where it stopped the next time.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 use crate::{db, player, AppState};
 
@@ -30,6 +32,18 @@ struct Progress {
     total: u64,
 }
 
+/// What the notification shows; no `title` once the queue is done.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(desktop, allow(dead_code))]
+struct Report {
+    title: Option<String>,
+    percent: i32,
+    waiting: usize,
+    /// Finished and failed since the queue last ran empty.
+    finished: u32,
+    failed: u32,
+}
+
 pub struct Downloads {
     dir: PathBuf,
     queue: Mutex<VecDeque<String>>,
@@ -38,6 +52,8 @@ pub struct Downloads {
     current: Mutex<Option<String>>,
     /// Set to the current video's id to stop it.
     cancel: Mutex<Option<String>>,
+    /// For the notification (see [`notify`]).
+    report: watch::Sender<Report>,
 }
 
 impl Downloads {
@@ -50,6 +66,7 @@ impl Downloads {
             wake: Notify::new(),
             current: Mutex::new(None),
             cancel: Mutex::new(None),
+            report: watch::Sender::new(Report::default()),
         }
     }
 
@@ -88,6 +105,26 @@ impl Downloads {
         self.current.lock().unwrap().clone()
     }
 
+    fn report(&self, new: Report) {
+        self.report.send_if_modified(|r| {
+            let changed = *r != new;
+            *r = new;
+            changed
+        });
+    }
+
+    /// Updates the notification's percentage (and what's waiting).
+    fn progress(&self, done: u64, total: u64) {
+        let percent = (done * 100).checked_div(total).map_or(-1, |p| p.min(100) as i32);
+        let waiting = self.queue.lock().unwrap().len();
+        self.report.send_if_modified(|r| {
+            let changed = r.percent != percent || r.waiting != waiting;
+            r.percent = percent;
+            r.waiting = waiting;
+            changed
+        });
+    }
+
     fn cancelled(&self, id: &str) -> bool {
         self.cancel.lock().unwrap().as_deref() == Some(id)
     }
@@ -107,14 +144,26 @@ impl Downloads {
 
     /// Works through the queue for as long as the app runs.
     pub async fn run(app: AppHandle) {
+        let (mut finished, mut failed) = (0, 0);
         loop {
             let state = app.state::<AppState>();
-            let next = state.downloads.queue.lock().unwrap().pop_front();
+            // Made current while the queue is locked, so a Cancel can't miss it.
+            let (next, waiting) = {
+                let mut queue = state.downloads.queue.lock().unwrap();
+                let next = queue.pop_front();
+                (*state.downloads.current.lock().unwrap()).clone_from(&next);
+                (next, queue.len())
+            };
             let Some(id) = next else {
+                // Done for now: the notification says how it went.
+                state.downloads.report(Report { finished, failed, ..Default::default() });
+                (finished, failed) = (0, 0);
                 state.downloads.wake.notified().await;
                 continue;
             };
-            *state.downloads.current.lock().unwrap() = Some(id.clone());
+            let title = db::download(&state.db.lock().unwrap(), &id).ok().flatten().map(|d| d.video.title);
+            let title = title.filter(|t| !t.is_empty()).unwrap_or_else(|| "Downloading".into());
+            state.downloads.report(Report { title: Some(title), percent: -1, waiting, finished, failed });
             let _ = app.emit("downloads-changed", ());
             let result = download(&app, &id).await;
             *state.downloads.current.lock().unwrap() = None;
@@ -122,9 +171,55 @@ impl Downloads {
             if cancelled {
                 state.downloads.delete_files(&id);
             } else if let Err(e) = result {
+                failed += 1;
                 let _ = db::download_failed(&state.db.lock().unwrap(), &id, &e);
+            } else {
+                finished += 1;
             }
             let _ = app.emit("downloads-changed", ());
+        }
+    }
+}
+
+/// Stops and forgets every unfinished download: the notification's Cancel.
+#[cfg_attr(desktop, allow(dead_code))]
+fn cancel_all(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut ids: Vec<String> = state.downloads.queue.lock().unwrap().drain(..).collect();
+    ids.extend(state.downloads.current());
+    for id in ids {
+        state.downloads.remove(&id);
+        let _ = db::download_remove(&state.db.lock().unwrap(), &id);
+    }
+    let _ = app.emit("downloads-changed", ());
+}
+
+/// Keeps Android's download notification up to date, one update at a time
+/// (only the latest counts), and acts on its Cancel button.
+#[cfg(target_os = "android")]
+pub async fn notify(app: AppHandle) {
+    use tauri_plugin_vista_android::{DownloadStatus, VistaAndroidExt};
+    let mut changes = app.state::<AppState>().downloads.report.subscribe();
+    // What `run` said before this started counts too.
+    changes.mark_changed();
+    loop {
+        if changes.borrow().title.is_some() {
+            // While downloading, check in every second even without news,
+            // so a tap on Cancel is noticed soon.
+            if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(1), changes.changed()).await {
+                break;
+            }
+        } else if changes.changed().await.is_err() {
+            break;
+        }
+        let r = changes.borrow_and_update().clone();
+        let status = DownloadStatus { title: r.title, percent: r.percent, waiting: r.waiting, finished: r.finished, failed: r.failed };
+        let handle = app.clone();
+        let cancel = tauri::async_runtime::spawn_blocking(move || handle.vista_android().download_status(&status)).await;
+        match cancel {
+            Ok(Ok(true)) => cancel_all(&app),
+            Ok(Err(e)) => eprintln!("download notification: {e}"),
+            _ => {}
         }
     }
 }
@@ -175,6 +270,7 @@ async fn download_streams(app: &AppHandle, item: &db::Download) -> Result<(), St
                 if last_emit.elapsed() >= Duration::from_millis(500) {
                     last_emit = Instant::now();
                     let _ = app.emit("download-progress", Progress { id: id.clone(), done: done_before + n, total });
+                    state.downloads.progress(done_before + n, total);
                 }
             })
             .await?;

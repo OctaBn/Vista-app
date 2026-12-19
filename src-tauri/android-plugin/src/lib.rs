@@ -7,6 +7,8 @@
 //!   page, with fullscreen, picture-in-picture, background play and lock
 //!   screen controls. The page hears about it through `window.__vistaPlayer`.
 //! - The back button, which goes to the page first.
+//! - Downloads keep going in the background (DownloadService), with a
+//!   notification that shows how far along they are.
 //! - New video notifications: WorkManager checks your subscriptions' feeds
 //!   in the background, with Vista closed too.
 
@@ -90,6 +92,25 @@ struct Place {
     place: String,
 }
 
+/// How the downloads are going, for the notification. No `title` when
+/// they're done.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadStatus {
+    pub title: Option<String>,
+    /// -1 while it isn't known yet.
+    pub percent: i32,
+    pub waiting: usize,
+    /// Finished and failed since the downloads began.
+    pub finished: u32,
+    pub failed: u32,
+}
+
+#[derive(Deserialize)]
+struct Cancel {
+    cancel: bool,
+}
+
 #[derive(Serialize)]
 struct Command<'a> {
     command: &'a str,
@@ -170,6 +191,15 @@ impl<R: Runtime> VistaAndroid<R> {
         self.0
             .run_mobile_plugin::<Place>("saveBackup", BackupArgs { path, name, keep })
             .map(|p| p.place)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Keeps Vista running while it downloads, with a notification. Returns
+    /// true when its Cancel button was tapped since the last call.
+    pub fn download_status(&self, status: &DownloadStatus) -> Result<bool, String> {
+        self.0
+            .run_mobile_plugin::<Cancel>("downloadStatus", status)
+            .map(|c| c.cancel)
             .map_err(|e| e.to_string())
     }
 

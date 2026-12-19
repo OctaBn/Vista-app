@@ -1,5 +1,5 @@
 //! Backing up and restoring what you made in Vista: subscriptions, watch
-//! history (with where you stopped), Watch later, saved playlists, searches,
+//! history (with where you stopped), Watch later, saved and your own playlists, searches,
 //! what you said you're not interested in, and the page's settings. A backup
 //! is one file: a consistent SQLite copy of the database (made with `VACUUM
 //! INTO`) plus a `backup_meta` table. The feed and For you are left to be
@@ -13,8 +13,10 @@ use serde::Serialize;
 
 /// Marks a file as a Vista backup.
 const MAGIC: &str = "vista-backup-1";
-/// Tables copied back on restore.
-const TABLES: &[&str] = &["subscriptions", "history", "later", "saved_playlists", "searches", "hidden"];
+/// Tables copied back on restore. A playlist comes before its videos, which
+/// point at it.
+const TABLES: &[&str] =
+    &["subscriptions", "history", "later", "saved_playlists", "my_playlists", "my_playlist_videos", "searches", "hidden"];
 /// Safety copies made before a restore that are kept.
 const KEEP_SAFETY_COPIES: usize = 5;
 /// How automatic backups' names start; only these are ever deleted. (Phones
@@ -112,7 +114,7 @@ fn summarize(conn: &Connection) -> Res<Summary> {
         subscriptions: count(conn, "subscriptions"),
         history: count(conn, "history"),
         later: count(conn, "later"),
-        playlists: count(conn, "saved_playlists"),
+        playlists: count(conn, "saved_playlists") + count(conn, "my_playlists"),
     })
 }
 
@@ -212,12 +214,14 @@ mod tests {
         db::history_add(&conn, &video("v1")).unwrap();
         db::later_set(&conn, &video("v2"), true).unwrap();
         db::search_add(&conn, "cats").unwrap();
+        let mine = db::my_playlist_create(&conn, "Walks").unwrap();
+        db::my_playlist_set(&conn, mine, &video("v3"), true).unwrap();
         db::hide(&conn, &db::Hidden { id: "UCx".into(), kind: "channel".into(), name: "Loud".into() }).unwrap();
         db::set_meta(&conn, "recs", "{}").unwrap();
 
         let file = dir.join("my.vista-backup");
         let made = create(&conn, &file, r#"{"quality":720}"#).unwrap();
-        assert_eq!((made.subscriptions, made.history, made.later, made.playlists), (1, 1, 1, 0));
+        assert_eq!((made.subscriptions, made.history, made.later, made.playlists), (1, 1, 1, 1));
         assert!(!dir.join("my.part").exists());
 
         // Change everything after the backup.
@@ -226,6 +230,7 @@ mod tests {
         db::later_set(&conn, &video("v2"), false).unwrap();
         db::searches_clear(&conn).unwrap();
         db::unhide(&conn, "UCx").unwrap();
+        db::my_playlist_delete(&conn, mine).unwrap();
 
         let (summary, settings, safety) = restore(&conn, &file, &dir.join("safety"), "{}").unwrap();
         assert_eq!(summary, made);
@@ -235,6 +240,8 @@ mod tests {
         assert_eq!(db::later(&conn).unwrap().len(), 1);
         assert_eq!(db::searches(&conn, 10).unwrap(), ["cats"]);
         assert_eq!(db::hidden(&conn).unwrap().len(), 1);
+        let (p, videos) = db::my_playlist(&conn, mine).unwrap().unwrap();
+        assert_eq!((p.name.as_str(), videos.len()), ("Walks", 1));
         // For you is made again for the restored history.
         assert!(db::meta(&conn, "recs").unwrap().is_none());
         // The data replaced by the restore was kept.

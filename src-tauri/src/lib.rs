@@ -101,11 +101,7 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let conn = db::open(&data_dir.join("vista.db"))?;
-            let pending = db::downloads(&conn)?
-                .into_iter()
-                .filter(|d| !d.done && d.error.is_none())
-                .map(|d| d.video.id)
-                .collect();
+            let pending = db::pending_downloads(&conn)?;
             let http = reqwest::Client::builder()
                 .user_agent(youtube::BROWSER_UA)
                 .connect_timeout(Duration::from_secs(10))
@@ -143,6 +139,8 @@ pub fn run() {
                 }
             });
             tauri::async_runtime::spawn(downloads::Downloads::run(app.handle().clone()));
+            #[cfg(target_os = "android")]
+            tauri::async_runtime::spawn(downloads::notify(app.handle().clone()));
             let handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || handle.state::<AppState>().image_cache.trim());
             // Imported subscriptions arrive without avatars; fetch them.
@@ -174,6 +172,12 @@ pub fn run() {
             commands::playlist,
             commands::playlist_save,
             commands::saved_playlists,
+            commands::my_playlists,
+            commands::my_playlist,
+            commands::my_playlist_create,
+            commands::my_playlist_rename,
+            commands::my_playlist_delete,
+            commands::my_playlist_set,
             commands::resolve_link,
             commands::downloads_list,
             commands::download_add,
@@ -189,9 +193,11 @@ pub fn run() {
             commands::subscribe,
             commands::import_subscriptions,
             commands::history,
+            commands::history_add,
             commands::history_progress,
             commands::history_remove,
             commands::positions,
+            commands::video_status,
             commands::hidden,
             commands::hide,
             commands::later,
