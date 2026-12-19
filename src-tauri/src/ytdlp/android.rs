@@ -7,19 +7,14 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 use tauri::AppHandle;
 use tauri_plugin_vista_android::VistaAndroidExt;
-use tokio::sync::RwLock;
 
-use super::{Status, UPDATE_INTERVAL};
+use super::Status;
 
 pub struct YtDlp {
     app: AppHandle,
-    /// Touched after every update check; its age says when the next is due.
-    stamp: PathBuf,
     /// yt-dlp keeps what it worked out about YouTube's player code here, so
     /// later runs skip the slow part. Its default (~/.cache) isn't writable.
     cache: PathBuf,
-    /// Runs share it; an update takes it alone so no run sees a half-written copy.
-    lock: RwLock<()>,
     /// Holds `player_cache.py`, which lets yt-dlp keep YouTube's prepared
     /// player script; `None` if it couldn't be written.
     plugin_dir: Option<String>,
@@ -55,9 +50,7 @@ impl YtDlp {
     pub fn new(app: AppHandle, bin_dir: PathBuf) -> Self {
         Self {
             app,
-            stamp: bin_dir.join("ytdlp-checked"),
             cache: bin_dir.join("cache"),
-            lock: RwLock::new(()),
             plugin_dir: install_plugin(&bin_dir),
             worker: install_worker(&bin_dir),
         }
@@ -98,13 +91,14 @@ impl YtDlp {
     }
 
     pub async fn status(&self) -> Status {
-        // Waits out a running update, so the version shown is the new one.
-        let _guard = self.lock.read().await;
+        // This also starts the persistent worker and imports YouTube offline.
+        let worker = self.worker.clone();
         let version = self
-            .call(|app| app.vista_android().ytdlp_version())
+            .call(move |app| app.vista_android().ytdlp(&["--version".into()], worker.as_deref()))
             .await
             .ok()
-            .flatten();
+            .filter(|out| out.exit_code == 0 && !out.out.trim().is_empty())
+            .map(|out| format!("{} (OctaBn)", out.out.trim()));
         Status {
             installed: version.is_some(),
             managed: true,
@@ -114,38 +108,11 @@ impl YtDlp {
         }
     }
 
-    /// Also due on first launch: the copy in the app is as old as the app.
-    pub fn update_due(&self) -> bool {
-        std::fs::metadata(&self.stamp)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_none_or(|age| age > UPDATE_INTERVAL)
-    }
-
-    /// Updates the bundled copy to the latest release. Returns the new
-    /// version, or `None` when it was already current.
-    pub async fn update(&self, _http: &reqwest::Client) -> Result<Option<String>, String> {
-        let _guard = self.lock.write().await;
-        let update = self.call(|app| app.vista_android().ytdlp_update()).await?;
-        if let Some(dir) = self.stamp.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&self.stamp, b"");
-        if update.updated {
-            // A new yt-dlp may prepare players differently.
-            let _ = std::fs::remove_dir_all(self.player_cache());
-        }
-        Ok(update.version.filter(|_| update.updated))
-    }
-
-    /// yt-dlp always comes with the app here; "installing" means updating it.
     pub async fn install(
         &self,
-        http: &reqwest::Client,
+        _http: &reqwest::Client,
         _progress: impl FnMut(u64, Option<u64>),
     ) -> Result<String, String> {
-        self.update(http).await?;
         self.status()
             .await
             .version
@@ -153,7 +120,6 @@ impl YtDlp {
     }
 
     pub(super) async fn run_json(&self, args: &[&str]) -> Result<Value, String> {
-        let _guard = self.lock.read().await;
         let cache = self.cache.to_string_lossy();
         let plugins = self.plugin_dir.as_deref().map(|d| ["--plugin-dirs", d]);
         let args: Vec<String> = super::BASE_ARGS

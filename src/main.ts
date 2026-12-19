@@ -17,6 +17,7 @@ import {
   type Watched,
 } from "./api";
 import { applyIcons, icon, type IconName } from "./icons";
+import { autoplayVideo, NextVideoPrefetch } from "./nextVideo";
 import { isAndroid, player } from "./player";
 import { save, settings, SKIP_CATEGORIES } from "./settings";
 
@@ -244,17 +245,20 @@ function videoCard(v: Video, opts: { compact?: boolean; extra?: SheetItem[]; rea
   card.addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
     if (target.closest(".more")) {
-      e.stopPropagation();
+      // The queue's click handler would otherwise advance past this card.
+      e.stopImmediatePropagation();
       videoMenu(v, opts.extra);
     } else if (target.closest(".avatar") && v.channelId) {
-      e.stopPropagation();
+      e.stopImmediatePropagation();
       openChannel(v.channelId, { id: v.channelId, name: v.channel, avatar: v.avatar });
     } else {
       void openVideo(v);
     }
   });
   // A head start: the touch comes a moment before the tap.
-  card.addEventListener("pointerdown", () => prefetch([v.id]), { once: true });
+  card.addEventListener("pointerdown", (e) => {
+    if (!(e.target as HTMLElement).closest(".more, .avatar")) prefetch([v.id]);
+  }, { once: true });
   swipeToQueue(card, v);
   return card;
 }
@@ -367,12 +371,10 @@ async function videoMenu(v: Video, extra: SheetItem[] = []) {
 
 /** Ids of videos and channels kept out of recommendations, for autoplay to skip. */
 let hiddenIds = new Set<string>();
-void api.hidden().then((h) => (hiddenIds = new Set(h.map((x) => x.id))), () => {});
-
-/** The first of `videos` you haven't said you're not interested in. */
-function firstWanted(videos: Video[] | undefined): Video | undefined {
-  return videos?.find((v) => !hiddenIds.has(v.id) && !(v.channelId && hiddenIds.has(v.channelId)));
-}
+void api.hidden().then((h) => {
+  hiddenIds = new Set(h.map((x) => x.id));
+  prepareNext();
+}, () => {});
 
 /** Settings → Not interested: tapping one lets it into recommendations again. */
 async function hiddenSheet() {
@@ -399,6 +401,7 @@ async function setHidden(item: Hidden, on: boolean) {
   }
   if (on) hiddenIds.add(item.id);
   else hiddenIds.delete(item.id);
+  prepareNext();
   // Lists already made leave it out from now on.
   topicCache.clear();
   if (!on) return;
@@ -426,6 +429,20 @@ let queue: Video[] = (() => {
   }
 })();
 
+const nextPrefetch = new NextVideoPrefetch((id) => prefetch([id]));
+const CHECK_AHEAD = 45; // seconds before the end
+
+function prepareNext() {
+  if (!settings.prefetch || !current?.info || current.ended || sleepAtEnd || !player.state.playing || player.state.buffering) {
+    nextPrefetch.update();
+    return;
+  }
+  const next = queue[0] ?? (settings.autoplay ? autoplayVideo(current.page?.related.items, hiddenIds, current.video.id) : undefined);
+  const duration = player.state.duration ?? current.info.duration;
+  const nearEnd = !current.info.live && duration != null && duration - player.state.position <= CHECK_AHEAD;
+  nextPrefetch.update(next?.id, nearEnd);
+}
+
 function saveQueue() {
   try {
     localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
@@ -434,6 +451,7 @@ function saveQueue() {
   }
   drawQueue();
   drawMini();
+  prepareNext();
 }
 
 function queueAdd(v: Video, next: boolean) {
@@ -448,7 +466,6 @@ function queueAdd(v: Video, next: boolean) {
     return;
   }
   toast(next ? "Plays next" : `Added to queue (${queue.length})`);
-  if (queue[0]?.id === v.id) prefetch([v.id]);
 }
 
 /** Plays the next video in the queue; false when it's empty. */
@@ -561,6 +578,7 @@ let sleepAtEnd = false;
 function setSleep(choice: number | "end" | null) {
   sleepAt = typeof choice === "number" ? Date.now() + choice * 60_000 : null;
   sleepAtEnd = choice === "end";
+  prepareNext();
   player.sleep(typeof choice === "number" ? choice * 60 : 0);
   drawSleepChip();
 }
@@ -1867,10 +1885,14 @@ function renderSettings(): HTMLElement {
       (q) => save({ quality: q }),
       (q) => (q > 1080 ? "Uses more data and battery" : q <= 480 ? "Saves data" : undefined),
     ),
-    toggleRow("Prepare videos ahead", "Starts videos sooner by getting ready for the ones you're likely to open next. Uses a little more battery and data.", settings.prefetch, (on) =>
-      save({ prefetch: on }),
-    ),
-    toggleRow("Autoplay", "When a video ends and the queue is empty, play the first related video", settings.autoplay, (on) => save({ autoplay: on })),
+    toggleRow("Prepare videos ahead", "Starts videos sooner by getting ready for the ones you're likely to open next. Uses a little more battery and data.", settings.prefetch, (on) => {
+      save({ prefetch: on });
+      prepareNext();
+    }),
+    toggleRow("Autoplay", "When a video ends and the queue is empty, play the first related video", settings.autoplay, (on) => {
+      save({ autoplay: on });
+      prepareNext();
+    }),
   );
   if (isAndroid) {
     playback.append(
@@ -2165,6 +2187,7 @@ function closeVideo() {
   saveProgress();
   token++;
   current = null;
+  nextPrefetch.update();
   player.stop();
   // Nothing left to pause.
   if (sleepAt || sleepAtEnd) setSleep(null);
@@ -2228,7 +2251,7 @@ async function openVideo(v: Video, startAt?: number) {
 
 async function startPlayback(v: Video, start: number, myToken: number, quality = settings.quality, fresh = false) {
   setOverlay(`<img class="slot-thumb" alt="" src="${esc(sharpThumb(v.thumbnail))}" />${spinner("Getting the video…")}`);
-  // The very first video after installing also unpacks yt-dlp.
+  // On first launch, the worker may still be unpacking Python.
   const slow = window.setTimeout(() => {
     const text = overlayEl.querySelector(".loading");
     if (text) text.lastChild!.textContent = "Still working… the first video takes longer.";
@@ -2240,12 +2263,7 @@ async function startPlayback(v: Video, start: number, myToken: number, quality =
     setOverlay(null);
     if (!watchOpen) player.setVisible(false);
     drawPlayInfo();
-    // Get the next video ready while this one plays.
-    window.setTimeout(() => {
-      if (myToken !== token) return;
-      const next = queue[0] ?? (settings.autoplay ? firstWanted(current?.page?.related.items) : undefined);
-      if (next) prefetch([next.id]);
-    }, 15_000);
+    prepareNext();
   } catch (e) {
     const text = message(e);
     if (text === "superseded" || myToken !== token) return;
@@ -2292,6 +2310,7 @@ function drawWatch(v: Video) {
   drawAutoplay();
   autoplay.addEventListener("click", () => {
     save({ autoplay: !settings.autoplay });
+    prepareNext();
     drawAutoplay();
     toast(settings.autoplay ? "Autoplay on: a related video plays when the queue is empty" : "Autoplay off");
   });
@@ -2346,6 +2365,7 @@ async function loadWatchInfo(v: Video, myToken: number) {
   }
   if (myToken !== token || !current) return;
   current.page = page;
+  prepareNext();
   current.saved = page.saved;
   // The page knows more than the list the video came from.
   current.video = {
@@ -2564,6 +2584,7 @@ player.on((e) => {
   if (!current) return;
   switch (e.type) {
     case "state":
+      prepareNext();
       drawMini();
       if (!e.state.playing) saveProgress();
       if (e.state.ended && current.info && !current.ended) {
@@ -2576,7 +2597,7 @@ player.on((e) => {
           break;
         }
         // Next in the queue, else (with Autoplay on) the first related video.
-        const related = firstWanted(current.page?.related.items);
+        const related = autoplayVideo(current.page?.related.items, hiddenIds, current.video.id);
         if (!playNext() && settings.autoplay && related) void openVideo(related);
       }
       drawSleepChip();
@@ -2588,6 +2609,7 @@ player.on((e) => {
         saveProgress();
       }
       const d = e.duration ?? current.info?.duration;
+      if (!current.info?.live && d && d - e.position <= CHECK_AHEAD) prepareNext();
       $("#mini-progress").style.width = d ? `${(e.position / d) * 100}%` : "0";
       markChapter(e.position);
       drawSleepChip();

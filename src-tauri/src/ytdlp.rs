@@ -2,7 +2,7 @@
 //! audio stream URLs. How it runs depends on the platform (see `desktop` and
 //! `android`); reading its output is shared.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -19,7 +19,8 @@ pub use desktop::YtDlp;
 
 /// YouTube changes often and old yt-dlp releases stop working, so the copy
 /// Vista manages is checked for updates this often.
-const UPDATE_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+#[cfg(desktop)]
+const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 /// Passed on every run, before the run's own arguments.
 const BASE_ARGS: &[&str] = &["--no-warnings", "--ignore-config"];
 

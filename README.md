@@ -48,6 +48,10 @@ Download the APK from the [latest release](https://github.com/OctaBn/Vista-app/r
 
 Vista is built with [Tauri 2](https://tauri.app): a Rust core and a plain TypeScript page, plus a small Kotlin plugin for Android. Streams always come from [yt-dlp](https://github.com/yt-dlp/yt-dlp), which runs inside the app through [youtubedl-android](https://github.com/yausername/youtubedl-android) (with its own Python and QuickJS). For playback, Vista asks yt-dlp for the available streams, headers, duration, chapters and live status. Search, video and channel pages come from YouTube's web API, and the subscriptions feed from YouTube's public RSS feeds. The details are in the source: `src-tauri/src` (Rust), `src` (the page) and `src-tauri/android-plugin` (Kotlin).
 
+Android bundles the [OctaBn yt-dlp fork](https://github.com/OctaBn/yt-dlp) based on 2026.12.12. The Python worker loads YouTube in the background at launch and exits after ten idle minutes. Vista prepares the next queued video or autoplay pick when **Prepare videos ahead** is enabled. Playback and downloads share pending lookups. The app keeps up to 64 resolved streams in memory and refreshes them after three hours or a minute before a known URL expiry, whichever comes first. Live results expire after 90 seconds.
+
+The Android engine updates with the app. To refresh it, build the fork's CPython 3.12 Android archive with `devscripts/make_android.py`, replace `src-tauri/android-plugin/android/src/main/res/raw/ytdlp` and update the SHA-256 in `VistaPlugin.kt`. The plugin checks the installed copy at startup so an older download cannot override the bundled version.
+
 ### Building
 
 Requirements: Rust, Node.js 18+, the [Tauri prerequisites](https://tauri.app/start/prerequisites/) and the Android SDK and NDK.

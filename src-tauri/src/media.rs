@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, UriSchemeResponder};
@@ -30,41 +30,152 @@ const MAX_ATTEMPTS: u32 = 6;
 
 type Fail = (StatusCode, String);
 
-struct Entry {
-    created: Instant,
-    cell: Arc<OnceCell<Resolved>>,
+const MAX_STREAMS: usize = 64;
+
+/// Signed file URLs carry a query parameter, HLS manifests a path segment.
+fn url_expiry(url: &str) -> Option<u64> {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    query.split('&').find_map(|p| p.strip_prefix("expire=")?.parse().ok())
+        .or_else(|| path.split_once("/expire/")?.1.split('/').next()?.parse().ok())
 }
 
-/// Resolved streams by video id. Concurrent requests for the same id share
-/// one yt-dlp run.
+struct Cached {
+    stream: Arc<Resolved>,
+    expiry: Option<u64>,
+}
+
+impl Cached {
+    fn new(stream: Resolved) -> Self {
+        let expiry = stream.formats.iter()
+            .flat_map(|f| std::iter::once(f.url.as_str()).chain(f.manifest_url.as_deref()))
+            .filter_map(url_expiry)
+            .min();
+        Self { stream: Arc::new(stream), expiry }
+    }
+
+    fn fresh(&self, now: u64) -> bool {
+        let stream = &self.stream;
+        let ttl = if stream.live { Duration::from_secs(90) } else { STREAM_TTL };
+        stream.resolved_at.elapsed() < ttl && self.expiry.is_none_or(|t| t > now.saturating_add(60))
+    }
+}
+
+struct Entry {
+    used: Instant,
+    cell: Arc<OnceCell<Cached>>,
+}
+
+impl Entry {
+    fn reusable(&self, now: u64) -> bool {
+        // An empty cell with no other owner is a failed or cancelled lookup.
+        self.cell.get().map_or_else(|| Arc::strong_count(&self.cell) > 1, |c| c.fresh(now))
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Share one lookup across prefetch, playback and downloads. Keep URLs in memory only.
 #[derive(Default)]
 pub struct StreamCache {
     map: Mutex<HashMap<String, Entry>>,
 }
 
 impl StreamCache {
-    pub async fn get(&self, ytdlp: &YtDlp, id: &str) -> Result<Resolved, String> {
-        let cell = {
-            let mut map = self.map.lock().unwrap();
-            map.retain(|_, e| e.created.elapsed() < STREAM_TTL);
-            map.entry(id.to_string())
-                .or_insert_with(|| Entry {
-                    created: Instant::now(),
-                    cell: Arc::new(OnceCell::new()),
-                })
-                .cell
-                .clone()
-        };
-        cell.get_or_try_init(|| ytdlp.resolve(id)).await.cloned()
+    fn lookup(&self, key: String) -> Arc<OnceCell<Cached>> {
+        let mut map = self.map.lock().unwrap();
+        let now = now_secs();
+        map.retain(|_, entry| entry.reusable(now));
+        if let Some(entry) = map.get_mut(&key) {
+            entry.used = Instant::now();
+            return entry.cell.clone();
+        }
+        // Never evict an in-flight lookup, even during a burst of requests.
+        while map.len() >= MAX_STREAMS {
+            let Some(oldest) = map.iter().filter(|(_, e)| e.cell.initialized())
+                .min_by_key(|(_, e)| e.used).map(|(key, _)| key.clone()) else { break };
+            map.remove(&oldest);
+        }
+        let cell = Arc::new(OnceCell::new());
+        map.insert(key, Entry { used: Instant::now(), cell: cell.clone() });
+        cell
     }
 
-    /// Whether streams for `id` are found (or being found) already.
+    pub async fn get(&self, ytdlp: &YtDlp, id: &str) -> Result<Arc<Resolved>, String> {
+        let cell = self.lookup(id.to_string());
+        let cached = cell.get_or_try_init(|| async { ytdlp.resolve(id).await.map(Cached::new) }).await?;
+        Ok(cached.stream.clone())
+    }
+
     pub fn contains(&self, id: &str) -> bool {
-        self.map.lock().unwrap().get(id).is_some_and(|e| e.created.elapsed() < STREAM_TTL)
+        self.map.lock().unwrap().get(id).is_some_and(|e| e.reusable(now_secs()))
     }
 
     pub fn invalidate(&self, id: &str) {
         self.map.lock().unwrap().remove(id);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn stream(url: &str) -> Resolved {
+        Resolved {
+            formats: vec![crate::ytdlp::Format {
+                url: url.into(),
+                ..Default::default()
+            }],
+            duration: None,
+            chapters: Vec::new(),
+            live: false,
+            headers: Vec::new(),
+            resolved_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn checks_expiry_with_a_minute_to_spare() {
+        let cached = Cached::new(stream("https://cdn/video?id=1&expire=300&itag=2"));
+        assert!(cached.fresh(239));
+        assert!(!cached.fresh(240));
+        assert_eq!(url_expiry("https://cdn/expire/456/index?foo=1"), Some(456));
+        assert_eq!(url_expiry("https://cdn/file?expire=unknown"), None);
+        let mut live = stream("https://cdn/video?expire=500");
+        live.formats[0].manifest_url = Some("https://cdn/expire/400/index".into());
+        live.live = true;
+        live.resolved_at -= Duration::from_secs(91);
+        let cached = Cached::new(live);
+        assert_eq!(cached.expiry, Some(400));
+        assert!(!cached.fresh(0));
+    }
+
+    #[test]
+    fn shares_pending_and_completed_lookups_but_retries_after_failure() {
+        let cache = StreamCache::default();
+        let key = "video".to_string();
+        let pending = cache.lookup(key.clone());
+        assert!(Arc::ptr_eq(&pending, &cache.lookup(key.clone())));
+        drop(pending);
+        assert!(!cache.contains("video"));
+        let ready = cache.lookup(key.clone());
+        assert!(ready.set(Cached::new(stream("https://cdn/video"))).is_ok());
+        assert!(Arc::ptr_eq(&ready, &cache.lookup(key.clone())));
+        cache.invalidate("video");
+        assert!(!cache.contains("video"));
+    }
+
+    #[test]
+    fn caps_the_cache_without_evicting_active_lookups() {
+        let cache = StreamCache::default();
+        let pending = cache.lookup("video".to_string());
+        for i in 0..MAX_STREAMS + 2 {
+            let cell = cache.lookup(i.to_string());
+            assert!(cell.set(Cached::new(stream("https://cdn/video"))).is_ok());
+        }
+        assert_eq!(cache.map.lock().unwrap().len(), MAX_STREAMS);
+        assert!(Arc::ptr_eq(&pending, &cache.lookup("video".to_string())));
     }
 }
 

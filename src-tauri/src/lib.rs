@@ -15,7 +15,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager};
+#[cfg(desktop)]
+use tauri::Emitter;
+use tauri::Manager;
 
 /// A video as lists show it: search results, the feed, related videos.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -123,8 +125,18 @@ pub fn run() {
                 downloads: downloads::Downloads::new(data_dir.join("downloads"), pending),
             });
 
-            // Keep the managed yt-dlp current; YouTube breaks old releases.
+            // Warm the bundled fork off the UI thread, without resolving a URL.
+            #[cfg(target_os = "android")]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = handle.state::<AppState>().ytdlp.status().await;
+                });
+            }
+            // Only desktop downloads yt-dlp independently of the app.
+            #[cfg(desktop)]
             let handle = app.handle().clone();
+            #[cfg(desktop)]
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
                 if !state.ytdlp.update_due() {

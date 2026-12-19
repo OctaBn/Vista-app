@@ -8,3 +8,4 @@
 *.jar binary
 *.ico binary
 *.icns binary
+src-tauri/android-plugin/android/src/main/res/raw/ytdlp binary
