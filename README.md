@@ -23,7 +23,7 @@
 
 **Watching**
 - Videos play in Android's own player, with fullscreen, picture-in-picture and background play (sound only, with the screen off).
-- SponsorBlock skips sponsors, intros and the like, as you choose.
+- SponsorBlock skips sponsors, intros and the like, as you choose. Turn off all categories to skip the lookup entirely.
 - Dislike counts from Return YouTube Dislike.
 - Chapters, comments, a queue with autoplay, speed and quality, and a sleep timer.
 - Drag the video down to shrink it into the mini player and keep browsing, as in YouTube.
@@ -46,7 +46,7 @@ Download the APK from the [latest release](https://github.com/OctaBn/Vista-app/r
 
 ## How it works
 
-Vista is built with [Tauri 2](https://tauri.app): a Rust core and a plain TypeScript page, plus a small Kotlin plugin for Android. Streams always come from [yt-dlp](https://github.com/yt-dlp/yt-dlp), which runs inside the app through [youtubedl-android](https://github.com/yausername/youtubedl-android) (with its own Python and QuickJS). Search, video and channel pages come from YouTube's web API, and the subscriptions feed from YouTube's public RSS feeds. The details are in the source: `src-tauri/src` (Rust), `src` (the page) and `src-tauri/android-plugin` (Kotlin).
+Vista is built with [Tauri 2](https://tauri.app): a Rust core and a plain TypeScript page, plus a small Kotlin plugin for Android. Streams always come from [yt-dlp](https://github.com/yt-dlp/yt-dlp), which runs inside the app through [youtubedl-android](https://github.com/yausername/youtubedl-android) (with its own Python and QuickJS). For playback, Vista asks yt-dlp for the available streams, headers, duration, chapters and live status. Search, video and channel pages come from YouTube's web API, and the subscriptions feed from YouTube's public RSS feeds. The details are in the source: `src-tauri/src` (Rust), `src` (the page) and `src-tauri/android-plugin` (Kotlin).
 
 ### Building
 
@@ -58,6 +58,10 @@ node scripts/android.mjs build --apk --debug --target aarch64
 ```
 
 The desktop build (`npx tauri dev`) is only for testing.
+
+### Publishing updates
+
+Build the signed APK with `node scripts/release.mjs <version>`. Once the matching code is on `main`, run `node scripts/publish.mjs <version> <notes.md>` from that commit. The script creates a GitHub release for the commit and attaches the APK. Phones use the release notes when offering the update.
 
 ## License
 

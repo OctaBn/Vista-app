@@ -2787,8 +2787,8 @@ document.addEventListener("visibilitychange", () => {
 (navigator as any).connection?.addEventListener?.("change", () => void checkNetwork());
 
 // Desktop needs yt-dlp downloaded once; phones have it built in.
-void api.ytdlpStatus().then(async (s) => {
-  if (s.installed || isAndroid) return;
+if (!isAndroid) void api.ytdlpStatus().then(async (s) => {
+  if (s.installed) return;
   toast("Downloading yt-dlp, which Vista needs to play videos…", 60_000);
   try {
     const done = await api.ytdlpInstall();

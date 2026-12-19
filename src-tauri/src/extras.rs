@@ -18,7 +18,10 @@ pub struct Segment {
 
 /// The segments to skip in a video. Asks by the first characters of the id's
 /// hash, so SponsorBlock never learns which video is being watched.
-pub async fn segments(http: &reqwest::Client, video_id: &str) -> Result<Vec<Segment>, String> {
+pub async fn segments(http: &reqwest::Client, video_id: &str, skip: &[String]) -> Result<Vec<Segment>, String> {
+    if skip.is_empty() {
+        return Ok(Vec::new());
+    }
     let prefix = &format!("{:x}", Sha256::digest(video_id.as_bytes()))[..4];
     let categories = serde_json::to_string(CATEGORIES).unwrap_or_default();
     let resp = http
@@ -32,7 +35,9 @@ pub async fn segments(http: &reqwest::Client, video_id: &str) -> Result<Vec<Segm
         return Ok(Vec::new());
     }
     let body: Value = resp.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
-    Ok(parse_segments(&body, video_id))
+    let mut segments = parse_segments(&body, video_id);
+    segments.retain(|s| skip.contains(&s.category));
+    Ok(segments)
 }
 
 fn parse_segments(body: &Value, video_id: &str) -> Vec<Segment> {
@@ -85,6 +90,14 @@ pub async fn votes(http: &reqwest::Client, video_id: &str) -> Result<Votes, Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disabled_skipping_needs_no_network() {
+        // A network request would need a running Tokio runtime.
+        use futures_util::FutureExt;
+        let result = segments(&reqwest::Client::new(), "abc", &[]).now_or_never();
+        assert_eq!(result, Some(Ok(Vec::new())));
+    }
 
     #[test]
     fn reads_segments_for_this_video_only() {

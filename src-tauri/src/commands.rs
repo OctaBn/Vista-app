@@ -155,11 +155,10 @@ pub async fn play(
     }
     let (resolved, segments) = tokio::join!(
         state.streams.get(&state.ytdlp, &video.id),
-        extras::segments(&state.http, &video.id)
+        extras::segments(&state.http, &video.id, &skip)
     );
     let resolved = resolved?;
-    let mut segments = segments.unwrap_or_default();
-    segments.retain(|s| skip.contains(&s.category));
+    let segments = segments.unwrap_or_default();
     let choice = player::choose(&resolved, quality);
     // Desktop always plays the one file with sound and picture together.
     let (qualities, quality) = if cfg!(desktop) {
@@ -214,12 +213,11 @@ async fn play_saved(
     skip: &[String],
 ) -> CmdResult<PlayInfo> {
     // Offline, SponsorBlock can't answer; don't keep the video waiting for it.
-    let mut segments = tokio::time::timeout(std::time::Duration::from_secs(3), extras::segments(&state.http, &video.id))
+    let segments = tokio::time::timeout(std::time::Duration::from_secs(3), extras::segments(&state.http, &video.id, skip))
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    segments.retain(|s| skip.contains(&s.category));
     let path = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
     let mut args = LoadArgs {
         id: video.id.clone(),

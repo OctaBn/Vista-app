@@ -192,7 +192,13 @@ fn parse_resolved(info: &Value) -> Result<Resolved, String> {
 impl YtDlp {
     pub async fn resolve(&self, video_id: &str) -> Result<Resolved, String> {
         let url = format!("https://www.youtube.com/watch?v={video_id}");
-        let info = self.run_json(&["-j", "--no-playlist", &url]).await?;
+        // Keep all formats (including live manifests and fallback headers), but
+        // don't send thumbnails, subtitles and other page data through Android.
+        #[cfg(target_os = "android")]
+        let args = ["--print", "%(.{formats,http_headers,duration,chapters,is_live})j", "--no-playlist", &url];
+        #[cfg(desktop)]
+        let args = ["-j", "--no-playlist", &url];
+        let info = self.run_json(&args).await?;
         parse_resolved(&info)
     }
 }
@@ -209,6 +215,20 @@ mod tests {
         assert_eq!(parse_output(false, b"", err).unwrap_err(), "This video is private.");
         assert_eq!(parse_output(false, b"", "  boom \n").unwrap_err(), "boom");
         assert!(parse_output(true, b"not json", "").is_err());
+    }
+
+    #[test]
+    fn reads_live_manifest_and_fallback_headers() {
+        let r = parse_resolved(&json!({
+            "is_live": true,
+            "formats": [{
+                "format_id": "live", "url": "variant", "protocol": "m3u8_native",
+                "manifest_url": "master", "http_headers": { "User-Agent": "UA" }
+            }]
+        })).unwrap();
+        assert!(r.live && r.duration.is_none() && r.chapters.is_empty());
+        assert_eq!(r.headers, vec![("User-Agent".into(), "UA".into())]);
+        assert_eq!(crate::player::choose(&r, 720).hls, Some("master"));
     }
 
     #[test]
