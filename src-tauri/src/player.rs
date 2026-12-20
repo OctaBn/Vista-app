@@ -112,6 +112,8 @@ pub struct LoadArgs {
     pub channel: String,
     pub artwork: String,
     pub segments: Vec<Segment>,
+    pub qualities: Vec<u32>,
+    pub quality: Option<u32>,
 }
 
 impl LoadArgs {
@@ -127,6 +129,8 @@ impl LoadArgs {
             muxed_url: c.muxed.map(|f| f.url.clone()),
             hls_url: c.hls.map(str::to_string),
             headers: r.headers.iter().cloned().collect(),
+            qualities: c.heights.clone(),
+            quality: video.and_then(|f| f.height).or_else(|| c.muxed.and_then(|f| f.height)),
             ..Default::default()
         }
     }
@@ -188,6 +192,8 @@ mod tests {
         assert_eq!(choose(&r, 144).video.unwrap().id, "136");
         let args = LoadArgs::new("abc", &r, &c);
         assert_eq!(args.video_url.as_deref(), Some("https://cdn/137"));
+        assert_eq!(args.qualities, [1440, 1080, 720]);
+        assert_eq!(args.quality, Some(1080));
         assert!(args.playable());
     }
 

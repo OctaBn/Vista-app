@@ -2341,7 +2341,9 @@ function drawWatch(v: Video) {
     drawAutoplay();
     toast(settings.autoplay ? "Autoplay on: a related video plays when the queue is empty" : "Autoplay off");
   });
-  $("#chip-speed span").textContent = `${player.state.rate}×`;
+  const speedChip = $("#chip-speed");
+  speedChip.hidden = isAndroid;
+  speedChip.querySelector("span")!.textContent = `${player.state.rate}×`;
   $("#chip-save").addEventListener("click", () => current && void setLater(current.video, !current.saved));
   $("#chip-playlist").addEventListener("click", () => current && void playlistPicker(current.video));
   $("#chip-share").addEventListener("click", () => current && shareSheet(current.video));
@@ -2582,7 +2584,7 @@ function drawPlayInfo() {
   const info = current?.info;
   if (!info) return;
   const q = $("#chip-quality");
-  q.hidden = !info.quality || info.qualities.length < 2;
+  q.hidden = isAndroid || !info.quality || info.qualities.length < 2;
   q.querySelector("span")!.textContent = info.quality ? `${info.quality}p` : "";
   const note = watchBody.querySelector<HTMLElement>(".sb-note")!;
   const notes = [
@@ -2629,6 +2631,10 @@ player.on((e) => {
     case "state":
       prepareNext();
       drawMini();
+      {
+        const s = document.querySelector<HTMLElement>("#chip-speed span");
+        if (s) s.textContent = `${e.state.rate}×`;
+      }
       if (!e.state.playing) saveProgress();
       if (e.state.ended && current.info && !current.ended) {
         current.ended = true;
@@ -2674,6 +2680,13 @@ player.on((e) => {
           c.retried = false;
           void startPlayback(c.video, c.info?.live ? 0 : player.state.position, c.token, c.info?.quality ?? settings.quality, true);
         });
+      }
+      break;
+    }
+    case "quality": {
+      const c = current;
+      if (c && c.info && e.quality !== c.info.quality) {
+        void startPlayback(c.video, c.info.live ? 0 : player.state.position, c.token, e.quality);
       }
       break;
     }

@@ -23,6 +23,7 @@ export type PlayerEvent =
   | { type: "error"; message: string; code?: string; position: number }
   | { type: "fullscreen"; on: boolean }
   | { type: "pip"; on: boolean }
+  | { type: "quality"; quality: number }
   // Phones: the native player is being dragged down (`y` in page pixels), or was let go.
   | { type: "drag"; y: number }
   | { type: "dragEnd"; minimize: boolean };

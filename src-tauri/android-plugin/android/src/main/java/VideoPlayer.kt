@@ -1,6 +1,7 @@
 package dev.vista.android
 
 import android.app.Activity
+import android.app.Dialog
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.content.Context
@@ -9,22 +10,33 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.TextUtils
 import android.util.Rational
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -32,10 +44,12 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -50,8 +64,11 @@ import androidx.media3.ui.PlayerView
 import app.tauri.annotation.InvokeArg
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 @InvokeArg
 class Segment {
@@ -74,6 +91,8 @@ class LoadArgs {
     var channel: String = ""
     var artwork: String? = null
     var segments: Array<Segment> = emptyArray()
+    var qualities: IntArray = intArrayOf()
+    var quality: Int? = null
 }
 
 @InvokeArg
@@ -178,6 +197,8 @@ object VideoPlayer {
     private lateinit var webView: WebView
     private lateinit var box: PlayerBox
     private lateinit var view: PlayerView
+    private lateinit var titleBar: FrameLayout
+    private lateinit var titleView: TextView
 
     var player: ExoPlayer? = null
         private set
@@ -188,6 +209,12 @@ object VideoPlayer {
     /** The sleep timer: pauses here, so it works while the page sleeps in the background. */
     private val sleep = Runnable { player?.pause() }
     private var segments: List<Segment> = emptyList()
+    private var currentTitle = ""
+    private var availableQualities: List<Int> = emptyList()
+    private var currentQuality: Int? = null
+    private var controllerVisible = false
+    private var settingsDialog: Dialog? = null
+    private val speeds = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
     private var lastPosition = 0.0
     private var lastTimeEvent = 0L
     private var shown = false
@@ -202,11 +229,13 @@ object VideoPlayer {
 
     fun attach(activity: Activity, webView: WebView) {
         val owner = activity as? ComponentActivity ?: return
+        dismissSettings()
         this.activity = owner
         this.webView = webView
         shown = false
         fullscreen = false
         inPip = false
+        controllerVisible = false
         view = PlayerView(owner).apply {
             player = this@VideoPlayer.player
             setBackgroundColor(Color.BLACK)
@@ -215,11 +244,52 @@ object VideoPlayer {
             setShowSubtitleButton(false)
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
             setFullscreenButtonClickListener { on -> setFullscreen(on) }
+            setControllerVisibilityListener(
+                PlayerView.ControllerVisibilityListener { vis ->
+                    controllerVisible = vis == View.VISIBLE
+                    updateTitleBar(animate = true)
+                },
+            )
+        }
+        // Replace Media3's built-in gear popup so Quality sits beside Speed and Audio.
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.setOnClickListener {
+            showSettingsMenu()
+        }
+        val d = owner.resources.displayMetrics.density
+        val padH = (20 * d).roundToInt()
+        val padTop = (16 * d).roundToInt()
+        val padBottom = (28 * d).roundToInt()
+        titleView = TextView(owner).apply {
+            text = currentTitle
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
+        }
+        titleBar = FrameLayout(owner).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xCC000000.toInt(), 0x55000000, 0x00000000),
+            )
+            setPadding(padH, padTop, padH, padBottom)
+            visibility = View.GONE
+            alpha = 0f
+            isClickable = false
+            isFocusable = false
+            addView(titleView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(titleBar) { v, insets ->
+            val cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(padH + cut.left, padTop + cut.top, padH + cut.right, padBottom)
+            insets
         }
         box = PlayerBox(owner).apply {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(titleBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
             // The page follows the drag, in its own pixels, and shrinks into
             // the mini player (hiding the box) when it went far enough.
             onDrag = { y -> emit("drag", JSONObject().put("y", y / resources.displayMetrics.density)) }
@@ -236,8 +306,10 @@ object VideoPlayer {
         owner.addOnPictureInPictureModeChangedListener { info ->
             inPip = info.isInPictureInPictureMode
             if (!inPip) leftPipAt = SystemClock.elapsedRealtime()
+            if (inPip) dismissSettings()
             view.useController = !inPip
             box.filled = inPip || fullscreen
+            updateTitleBar(animate = false)
             emit("pip", JSONObject().put("on", inPip))
         }
         // Turning the phone sideways while watching goes fullscreen, and back.
@@ -248,6 +320,7 @@ object VideoPlayer {
         }
         owner.lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) {
+                dismissSettings()
                 val p = player ?: return
                 // Closing the picture-in-picture window means "stop watching".
                 val closedPip = SystemClock.elapsedRealtime() - leftPipAt < 1500
@@ -331,6 +404,13 @@ object VideoPlayer {
             else -> progressive(args.muxedUrl ?: return)
         }
         segments = args.segments.sortedBy { it.start }
+        currentTitle = args.title
+        availableQualities = args.qualities.toList()
+        currentQuality = args.quality
+        if (::titleView.isInitialized) {
+            titleView.text = currentTitle
+            updateTitleBar(animate = false)
+        }
         lastPosition = args.start
         view.setExtraAdGroupMarkers(
             LongArray(segments.size) { (segments[it].start * 1000).toLong() },
@@ -367,9 +447,14 @@ object VideoPlayer {
             "hide" -> setShown(false)
             "stop" -> {
                 main.removeCallbacks(ticker)
+                dismissSettings()
                 p?.stop()
                 p?.clearMediaItems()
                 segments = emptyList()
+                currentTitle = ""
+                availableQualities = emptyList()
+                currentQuality = null
+                if (::titleView.isInitialized) titleView.text = ""
                 if (fullscreen) setFullscreen(false)
                 setShown(false)
             }
@@ -396,9 +481,11 @@ object VideoPlayer {
 
     private fun setShown(on: Boolean) {
         shown = on
+        if (!on) dismissSettings()
         box.animate().cancel()
         box.translationY = 0f
         box.visibility = if (on) View.VISIBLE else View.GONE
+        updateTitleBar(animate = false)
         updatePip()
     }
 
@@ -425,6 +512,268 @@ object VideoPlayer {
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
         emit("fullscreen", JSONObject().put("on", on))
+        if (on && ::titleBar.isInitialized) ViewCompat.requestApplyInsets(titleBar)
+        updateTitleBar(animate = false)
+    }
+
+    /** Shows the video title at the top of the player in fullscreen while controls are visible. */
+    private fun updateTitleBar(animate: Boolean) {
+        if (!::titleBar.isInitialized) return
+        val show = shown && fullscreen && !inPip && controllerVisible && currentTitle.isNotBlank()
+        titleBar.animate().cancel()
+        if (show) {
+            titleBar.visibility = View.VISIBLE
+            if (animate) titleBar.animate().alpha(1f).setDuration(150).start()
+            else titleBar.alpha = 1f
+        } else if (animate && titleBar.visibility == View.VISIBLE) {
+            titleBar.animate().alpha(0f).setDuration(150).withEndAction { titleBar.visibility = View.GONE }.start()
+        } else {
+            titleBar.alpha = 0f
+            titleBar.visibility = View.GONE
+        }
+    }
+
+    private fun dismissSettings() {
+        settingsDialog?.dismiss()
+        settingsDialog = null
+    }
+
+    private fun dp(n: Int): Int = (n * activity.resources.displayMetrics.density).roundToInt()
+
+    private fun speedLabel(rate: Float): String =
+        if (abs(rate - 1.0f) < 0.01f) "Normal" else "${rate.toString().removeSuffix(".0")}×"
+
+    private data class AudioOption(
+        val label: String,
+        val selected: Boolean,
+        val group: androidx.media3.common.Tracks.Group,
+        val trackIndex: Int,
+    )
+
+    private fun audioOptions(): List<AudioOption> {
+        val p = player ?: return emptyList()
+        val out = mutableListOf<AudioOption>()
+        for (group in p.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO || !group.isSupported) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                val fmt = group.getTrackFormat(i)
+                out += AudioOption(
+                    label = audioLabel(fmt, out.size + 1),
+                    selected = group.isTrackSelected(i),
+                    group = group,
+                    trackIndex = i,
+                )
+            }
+        }
+        return out
+    }
+
+    private fun audioLabel(fmt: Format, index: Int): String {
+        val parts = mutableListOf<String>()
+        val name = fmt.label?.takeIf { it.isNotBlank() }
+            ?: fmt.language?.takeIf { it.isNotBlank() && it != C.LANGUAGE_UNDETERMINED }?.let {
+                Locale.forLanguageTag(it).displayLanguage.takeIf { d -> d.isNotBlank() } ?: it
+            }
+        if (name != null) parts += name
+        if (fmt.bitrate != Format.NO_VALUE && fmt.bitrate > 0) parts += "${fmt.bitrate / 1000} kbps"
+        return if (parts.isNotEmpty()) parts.joinToString(" · ") else if (index == 1) "Default" else "Audio $index"
+    }
+
+    /** Native dark settings sheet inside the player: Quality, Playback speed and Audio. */
+    private fun showSettingsMenu() {
+        if (!::activity.isInitialized || activity.isFinishing || activity.isDestroyed) return
+        val p = player ?: return
+        dismissSettings()
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setCanceledOnTouchOutside(true)
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xFF1C1C1E.toInt())
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), 0xFF2E2E32.toInt())
+            }
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        val wrapper = FrameLayout(activity).apply {
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        dialog.setContentView(wrapper)
+
+        fun row(title: String, detail: String? = null, checked: Boolean = false, enabled: Boolean = true, onClick: (() -> Unit)? = null): View {
+            val line = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(50)
+                setPadding(dp(18), dp(10), dp(18), dp(10))
+                if (enabled && onClick != null) {
+                    val tv = TypedValue()
+                    if (activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)) {
+                        setBackgroundResource(tv.resourceId)
+                    }
+                    setOnClickListener { onClick() }
+                }
+            }
+            if (checked) {
+                line.addView(
+                    TextView(activity).apply {
+                        text = "✓"
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        setPadding(0, 0, dp(12), 0)
+                    },
+                )
+            }
+            line.addView(
+                TextView(activity).apply {
+                    text = title
+                    setTextColor(if (enabled) Color.WHITE else 0x88FFFFFF.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    typeface = if (checked) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            if (detail != null) {
+                line.addView(
+                    TextView(activity).apply {
+                        text = detail
+                        setTextColor(0xFFB3B3B8.toInt())
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    },
+                )
+            }
+            return line
+        }
+
+        fun header(title: String, onBack: () -> Unit): View {
+            val top = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            top.addView(row("‹  $title", onClick = onBack))
+            top.addView(
+                View(activity).apply { setBackgroundColor(0xFF2E2E32.toInt()) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)),
+            )
+            return top
+        }
+
+        lateinit var showRoot: () -> Unit
+
+        fun showQuality() {
+            card.removeAllViews()
+            card.addView(header("Quality") { showRoot() })
+            for (q in availableQualities) {
+                card.addView(
+                    row("${q}p", checked = currentQuality == q) {
+                        dialog.dismiss()
+                        view.hideController()
+                        if (q != currentQuality) emit("quality", JSONObject().put("quality", q))
+                    },
+                )
+            }
+        }
+
+        fun showSpeed() {
+            card.removeAllViews()
+            card.addView(header("Playback speed") { showRoot() })
+            val current = p.playbackParameters.speed
+            for (s in speeds) {
+                card.addView(
+                    row(speedLabel(s), checked = abs(current - s) < 0.01f) {
+                        p.setPlaybackSpeed(s)
+                        state()
+                        dialog.dismiss()
+                    },
+                )
+            }
+        }
+
+        fun showAudio() {
+            card.removeAllViews()
+            card.addView(header("Audio") { showRoot() })
+            val tracks = audioOptions()
+            if (tracks.isEmpty()) {
+                card.addView(row("Default", checked = true, enabled = false))
+                return
+            }
+            for (t in tracks) {
+                card.addView(
+                    row(t.label, checked = t.selected) {
+                        val params = p.trackSelectionParameters.buildUpon()
+                            .setOverrideForType(TrackSelectionOverride(t.group.mediaTrackGroup, listOf(t.trackIndex)))
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .build()
+                        p.trackSelectionParameters = params
+                        dialog.dismiss()
+                    },
+                )
+            }
+        }
+
+        showRoot = {
+            card.removeAllViews()
+            if (currentQuality != null || availableQualities.isNotEmpty()) {
+                val qLabel = currentQuality?.let { "${it}p" } ?: "Auto"
+                val canPick = availableQualities.size > 1
+                card.addView(
+                    row(
+                        "Quality",
+                        detail = if (canPick) "$qLabel  ›" else qLabel,
+                        enabled = canPick,
+                        onClick = if (canPick) ({ showQuality() }) else null,
+                    ),
+                )
+            }
+            card.addView(row("Playback speed", detail = "${speedLabel(p.playbackParameters.speed)}  ›") { showSpeed() })
+            val tracks = audioOptions()
+            val activeAudio = tracks.firstOrNull { it.selected }?.label ?: "Default"
+            card.addView(
+                row(
+                    "Audio",
+                    detail = if (tracks.size > 1) "$activeAudio  ›" else activeAudio,
+                    enabled = tracks.size > 1,
+                    onClick = if (tracks.size > 1) ({ showAudio() }) else null,
+                ),
+            )
+        }
+
+        showRoot()
+        settingsDialog = dialog
+        dialog.setOnDismissListener {
+            if (settingsDialog === dialog) settingsDialog = null
+            if (fullscreen && ::activity.isInitialized) {
+                val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                bars.hide(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+
+        val win = dialog.window
+        if (win != null) {
+            win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            win.setDimAmount(0.55f)
+            val dm = activity.resources.displayMetrics
+            val maxW = min(dm.widthPixels, dp(420))
+            win.setLayout(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+            win.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            if (fullscreen) {
+                win.setFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            }
+        }
+        dialog.show()
+        if (fullscreen && win != null) {
+            val bars = WindowCompat.getInsetsController(win, win.decorView)
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsetsCompat.Type.systemBars())
+            win.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        }
     }
 
     /** Going home while a video plays on the watch page shrinks it into a small window (Android 12+). */
