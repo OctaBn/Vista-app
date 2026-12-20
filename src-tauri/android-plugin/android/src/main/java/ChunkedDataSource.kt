@@ -1,6 +1,7 @@
 package dev.vista.android
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -12,11 +13,16 @@ import java.io.InterruptedIOException
 
 /**
  * Reads a YouTube stream in 10 MB requests (what yt-dlp uses too): YouTube's
- * CDN slows down single requests for a whole file. Each request is retried a
- * few times on 403, which a freshly issued stream URL answers for a moment.
+ * CDN slows down single requests for a whole file. Each request is tried
+ * immediately so ready URLs start with zero delay; temporary 403s on freshly
+ * issued URLs retry until the bounded monotonic [retryDeadlineMs] (derived
+ * from yt-dlp's `available_at`) elapses, then throw so playback falls back.
  */
 @OptIn(UnstableApi::class)
-class ChunkedDataSource(private val upstream: HttpDataSource) : DataSource {
+class ChunkedDataSource(
+    private val upstream: HttpDataSource,
+    private val retryDeadlineMs: Long = 0L,
+) : DataSource {
     private var spec: DataSpec? = null
     /** Absolute position of the next byte to read. */
     private var position = 0L
@@ -47,9 +53,13 @@ class ChunkedDataSource(private val upstream: HttpDataSource) : DataSource {
                 break
             } catch (e: HttpDataSource.InvalidResponseCodeException) {
                 upstream.close()
-                if (e.responseCode != 403 || ++attempt >= RETRIES) throw e
+                if (e.responseCode != 403) throw e
+                val now = SystemClock.elapsedRealtime()
+                val remaining = retryDeadlineMs - now
+                if (remaining <= 0L || ++attempt >= MAX_RETRIES) throw e
+                val delay = minOf(RETRY_STEP_MS * minOf(attempt, 3), remaining)
                 try {
-                    Thread.sleep(500L * attempt)
+                    Thread.sleep(delay)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw InterruptedIOException("interrupted")
@@ -104,12 +114,18 @@ class ChunkedDataSource(private val upstream: HttpDataSource) : DataSource {
         }
     }
 
-    class Factory(private val upstream: HttpDataSource.Factory) : DataSource.Factory {
-        override fun createDataSource(): DataSource = ChunkedDataSource(upstream.createDataSource())
+    class Factory(
+        private val upstream: HttpDataSource.Factory,
+        private val retryDeadlineMs: Long = 0L,
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource = ChunkedDataSource(upstream.createDataSource(), retryDeadlineMs)
     }
 
     companion object {
         const val CHUNK = 10L * 1024 * 1024
-        const val RETRIES = 5
+        const val DEFAULT_RETRY_WINDOW_MS = 5_000L
+        const val MAX_RETRY_WINDOW_MS = 12_000L
+        const val RETRY_STEP_MS = 400L
+        const val MAX_RETRIES = 20
     }
 }

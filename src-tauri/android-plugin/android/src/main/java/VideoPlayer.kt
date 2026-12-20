@@ -93,6 +93,7 @@ class LoadArgs {
     var segments: Array<Segment> = emptyArray()
     var qualities: IntArray = intArrayOf()
     var quality: Int? = null
+    var retryWindowMs: Long = ChunkedDataSource.DEFAULT_RETRY_WINDOW_MS
 }
 
 @InvokeArg
@@ -389,7 +390,9 @@ object VideoPlayer {
             .apply { args.artwork?.let { setArtworkUri(Uri.parse(it)) } }
             .build()
         fun item(url: String) = MediaItem.Builder().setUri(url).setMediaId(args.id).setMediaMetadata(metadata).build()
-        val chunked = ChunkedDataSource.Factory(http)
+        val retryWindowMs = args.retryWindowMs.coerceIn(ChunkedDataSource.DEFAULT_RETRY_WINDOW_MS, ChunkedDataSource.MAX_RETRY_WINDOW_MS)
+        val retryDeadlineMs = SystemClock.elapsedRealtime() + retryWindowMs
+        val chunked = ChunkedDataSource.Factory(http, retryDeadlineMs)
         val files = DefaultDataSource.Factory(activity.applicationContext)
         // Downloads are paths in the app's folder; everything else comes from YouTube.
         fun progressive(url: String): MediaSource =

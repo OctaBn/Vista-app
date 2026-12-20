@@ -59,6 +59,8 @@ pub struct Format {
     pub manifest_url: Option<String>,
     /// Dubbed and dynamic-range-compressed audio tracks rank below the original.
     pub language_preference: i64,
+    /// Unix timestamp (seconds) after which YouTube's CDN stops temporary pre-roll 403s.
+    pub available_at: Option<u64>,
 }
 
 impl Format {
@@ -152,6 +154,10 @@ fn parse_format(f: &Value) -> Option<Format> {
         protocol,
         manifest_url: f["manifest_url"].as_str().filter(|url| !url.trim().is_empty()).map(str::to_string),
         language_preference: f["language_preference"].as_i64().unwrap_or(-1),
+        available_at: f["available_at"]
+            .as_f64()
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t.ceil() as u64),
     })
 }
 
@@ -314,13 +320,15 @@ mod tests {
             "formats": [
                 { "format_id": "sb0", "format_note": "storyboard", "ext": "mhtml", "url": "x", "vcodec": "none", "acodec": "none" },
                 { "format_id": "140", "url": "a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 129.0, "filesize": 10 },
-                { "format_id": "137", "url": "v", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "tbr": 1700.0 },
+                { "format_id": "137", "url": "v", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "tbr": 1700.0, "available_at": 1800000009.4 },
             ],
         });
         let r = parse_resolved(&info).unwrap();
         assert_eq!(r.formats.len(), 2);
         assert!(r.formats[0].has_audio() && !r.formats[0].has_video());
+        assert_eq!(r.formats[0].available_at, None);
         assert_eq!(r.formats[1].height, Some(1080));
+        assert_eq!(r.formats[1].available_at, Some(1800000010));
         assert_eq!(r.headers, vec![("User-Agent".to_string(), "UA".to_string())]);
         assert_eq!(r.chapters[0].title, "Intro");
         assert!(parse_resolved(&json!({ "formats": [] })).is_err());

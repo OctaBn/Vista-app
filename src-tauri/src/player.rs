@@ -95,6 +95,24 @@ pub struct PlayInfo {
     pub offline: bool,
 }
 
+/// Minimum progressive 403 retry window on Android (matches legacy 5 s backoff).
+pub const MIN_RETRY_WINDOW_MS: u64 = 5_000;
+/// Upper bound on waiting for a YouTube `available_at` pre-roll timestamp so
+/// clock skew or persistent 403s still reach fallback promptly.
+pub const MAX_RETRY_WINDOW_MS: u64 = 12_000;
+
+/// Computes a fixed monotonic retry budget (in ms) for Android's progressive
+/// `ChunkedDataSource` when opening a stream. Ready streams still start on the
+/// first request with zero sleep; temporary 403s retry until this fixed window
+/// elapses, avoiding comparing elapsed age to a shrinking remaining wait.
+pub fn retry_window_ms(available_at: Option<u64>, now_secs: u64) -> u64 {
+    let wait_ms = available_at
+        .and_then(|avail| avail.checked_sub(now_secs))
+        .map(|secs| secs.saturating_add(1).saturating_mul(1_000))
+        .unwrap_or(0);
+    wait_ms.clamp(MIN_RETRY_WINDOW_MS, MAX_RETRY_WINDOW_MS)
+}
+
 /// Everything the Android player needs to play a video.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +132,8 @@ pub struct LoadArgs {
     pub segments: Vec<Segment>,
     pub qualities: Vec<u32>,
     pub quality: Option<u32>,
+    /// Bounded 403 retry window (ms) for progressive streams before failing over.
+    pub retry_window_ms: u64,
 }
 
 impl LoadArgs {
@@ -122,6 +142,15 @@ impl LoadArgs {
             (Some(v), Some(a)) => (Some(v), Some(a)),
             _ => (None, None),
         };
+        let available_at = [video, audio, c.muxed]
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.available_at)
+            .max();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         Self {
             id: id.to_string(),
             video_url: video.map(|f| f.url.clone()),
@@ -131,6 +160,7 @@ impl LoadArgs {
             headers: r.headers.iter().cloned().collect(),
             qualities: c.heights.clone(),
             quality: video.and_then(|f| f.height).or_else(|| c.muxed.and_then(|f| f.height)),
+            retry_window_ms: retry_window_ms(available_at, now),
             ..Default::default()
         }
     }
@@ -208,5 +238,21 @@ mod tests {
         assert_eq!(c.hls, Some("https://manifest/master.m3u8"));
         assert!(c.video.is_none() && c.heights.is_empty());
         assert!(LoadArgs::new("abc", &r, &c).playable());
+    }
+
+    #[test]
+    fn retry_window_bounds_available_at_for_preroll_and_skew() {
+        // Missing or past available_at keeps the 5 s baseline window.
+        assert_eq!(retry_window_ms(None, 1000), MIN_RETRY_WINDOW_MS);
+        assert_eq!(retry_window_ms(Some(990), 1000), MIN_RETRY_WINDOW_MS);
+        // A URL ready at +9 s gets a fixed 10 s monotonic window, so retrying at 7 s
+        // still continues past 9 s, while a persistent 403 expires at 10 s.
+        let window = retry_window_ms(Some(1009), 1000);
+        assert_eq!(window, 10_000);
+        assert!(7_000 < window);
+        assert!(9_000 < window);
+        assert!(10_000 >= window);
+        // Far-future timestamps (clock skew) are capped at 12 s so fallback still runs.
+        assert_eq!(retry_window_ms(Some(9999), 1000), MAX_RETRY_WINDOW_MS);
     }
 }
