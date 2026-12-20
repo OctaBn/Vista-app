@@ -46,10 +46,18 @@ struct Cached {
 
 impl Cached {
     fn new(stream: Resolved) -> Self {
+        Self::fetched_at(stream, now_secs())
+    }
+
+    /// A link already expired when yt-dlp handed it out means the phone's
+    /// clock is off: go by the cache's own timer instead of refetching every
+    /// time. One about to expire keeps its time, so `fresh` turns it down.
+    fn fetched_at(stream: Resolved, now: u64) -> Self {
         let expiry = stream.formats.iter()
             .flat_map(|f| std::iter::once(f.url.as_str()).chain(f.manifest_url.as_deref()))
             .filter_map(url_expiry)
-            .min();
+            .min()
+            .filter(|&t| t > now);
         Self { stream: Arc::new(stream), expiry }
     }
 
@@ -137,16 +145,26 @@ mod stream_tests {
 
     #[test]
     fn checks_expiry_with_a_minute_to_spare() {
-        let cached = Cached::new(stream("https://cdn/video?id=1&expire=300&itag=2"));
-        assert!(cached.fresh(239));
-        assert!(!cached.fresh(240));
+        let now = 1_800_000_000;
+        let link = |expire: u64| stream(&format!("https://cdn/video?id=1&expire={expire}&itag=2"));
+        let cached = Cached::fetched_at(link(now + 300), now);
+        assert!(cached.fresh(now + 239));
+        assert!(!cached.fresh(now + 240));
+        // Under a minute left: looked up again at once, not kept for hours.
+        assert!(!Cached::fetched_at(link(now + 30), now).fresh(now));
+        assert!(!Cached::fetched_at(link(now + 60), now).fresh(now));
+        assert!(Cached::fetched_at(link(now + 61), now).fresh(now));
+        // A clock far ahead of YouTube's must not expire every link at once.
+        assert!(Cached::fetched_at(link(now), now).fresh(now));
+        assert!(Cached::fetched_at(link(300), now).fresh(now));
+        assert!(Cached::new(link(300)).fresh(now_secs()));
         assert_eq!(url_expiry("https://cdn/expire/456/index?foo=1"), Some(456));
         assert_eq!(url_expiry("https://cdn/file?expire=unknown"), None);
         let mut live = stream("https://cdn/video?expire=500");
         live.formats[0].manifest_url = Some("https://cdn/expire/400/index".into());
         live.live = true;
         live.resolved_at -= Duration::from_secs(91);
-        let cached = Cached::new(live);
+        let cached = Cached::fetched_at(live, 0);
         assert_eq!(cached.expiry, Some(400));
         assert!(!cached.fresh(0));
     }
