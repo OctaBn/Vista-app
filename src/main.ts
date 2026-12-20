@@ -2669,10 +2669,12 @@ player.on((e) => {
       break;
     case "error": {
       const c = current;
+      if (e.id && e.id !== c.video.id) break;
       const resumeAt = c.info?.live ? 0 : e.position || player.state.position;
       // Stream URLs expire; get fresh ones once and carry on from the same spot.
       if (!c.retried) {
         c.retried = true;
+        player.setVisible(false);
         void startPlayback(c.video, resumeAt, c.token, c.info?.quality ?? settings.quality, true);
       } else {
         player.setVisible(false);

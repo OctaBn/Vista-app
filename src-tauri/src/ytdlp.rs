@@ -230,13 +230,28 @@ impl YtDlp {
         #[cfg(target_os = "android")]
         {
             let args = ["--print", "%(.{formats,http_headers,duration,chapters,is_live})j", "--no-playlist", &url];
-            self.resolve_with_fallback(&args).await
+            self.resolve_with_fallback(&args, true).await
         }
         #[cfg(desktop)]
         {
             let args = ["-j", "--no-playlist", &url];
             let info = self.run_json(&args).await?;
             parse_resolved(&info)
+        }
+    }
+
+    /// Resolves using yt-dlp's default client order (`tv_samsung,visionos`) on
+    /// Android when a fresh stream URL hit CDN 403 and no official copy ran.
+    pub async fn resolve_default_clients(&self, video_id: &str) -> Result<Resolved, String> {
+        #[cfg(target_os = "android")]
+        {
+            let url = format!("https://www.youtube.com/watch?v={video_id}");
+            let args = ["--print", "%(.{formats,http_headers,duration,chapters,is_live})j", "--no-playlist", &url];
+            self.resolve_with_fallback(&args, false).await
+        }
+        #[cfg(desktop)]
+        {
+            self.resolve(video_id).await
         }
     }
 

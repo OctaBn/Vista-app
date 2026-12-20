@@ -219,10 +219,10 @@ impl YtDlp {
     /// Runs the bundled copy, parses its streams, and retries once with the
     /// official copy if YouTube changed in a way the bundled copy can't handle
     /// yet. Each lookup starts with the bundled copy again.
-    pub(super) async fn resolve_with_fallback(&self, args: &[&str]) -> Result<Resolved, String> {
+    pub(super) async fn resolve_with_fallback(&self, args: &[&str], fast_client: bool) -> Result<Resolved, String> {
         let official = self.official.current();
         let version = official.as_ref().map(|(v, _)| v.clone());
-        let fork = self.run_fork(args);
+        let fork = self.run_fork(args, fast_client);
         let retry = official.map(|(_, path)| {
             move || async move {
                 let info = self.run_official(args, path).await?;
@@ -274,12 +274,19 @@ impl YtDlp {
         super::parse_output(out.exit_code == 0, out.out.as_bytes(), &out.err)
     }
 
-    async fn run_fork(&self, args: &[&str]) -> Result<Resolved, String> {
+    async fn run_fork(&self, args: &[&str], fast_client: bool) -> Result<Resolved, String> {
         let cache = self.cache.to_string_lossy();
+        // Prefer `visionos` ahead of `tv_samsung` on initial lookups: `tv_samsung`
+        // frequently carries 5-30 s server-side pre-roll ad 403 delays, whereas
+        // `visionos` (and yt-dlp's automatic fallbacks for kids/live videos) starts
+        // immediately. Retries after a CDN 403 fall back to yt-dlp's default order.
         // For 001 players yt-dlp's embed ES6 script is smaller to prepare.
         // Keep its other defaults, including exceptions for specific players.
-        const NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs";
-        const COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_js_variant=default,001>embed_es6_tcl";
+        const FAST_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung";
+        const FAST_COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;player_js_variant=default,001>embed_es6_tcl";
+        const DEFAULT_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs";
+        const DEFAULT_COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_js_variant=default,001>embed_es6_tcl";
+        let (normal, compact) = if fast_client { (FAST_NORMAL, FAST_COMPACT) } else { (DEFAULT_NORMAL, DEFAULT_COMPACT) };
         let run = async |options: &str| {
             let plugins = self.plugin_dir.as_deref().map(|d| ["--plugin-dirs", d]);
             let args: Vec<String> = super::BASE_ARGS
@@ -305,12 +312,12 @@ impl YtDlp {
         // missing cache or concurrent reader mustn't prevent this retry.
         let cooling_down = self.last_cache_wipe.lock().unwrap().is_some_and(|t| t.elapsed() < CACHE_WIPE_COOLDOWN);
         if cooling_down {
-            return run(NORMAL).await;
+            return run(normal).await;
         }
-        match run(COMPACT).await {
+        match run(compact).await {
             Err(e) if super::retry_default_player(&e) => {
                 self.try_wipe_player_cache();
-                run(NORMAL).await
+                run(normal).await
             }
             result => result,
         }

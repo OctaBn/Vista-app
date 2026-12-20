@@ -98,8 +98,9 @@ pub struct PlayInfo {
 /// Minimum progressive 403 retry window on Android (matches legacy 5 s backoff).
 pub const MIN_RETRY_WINDOW_MS: u64 = 5_000;
 /// Upper bound on waiting for a YouTube `available_at` pre-roll timestamp so
-/// clock skew or persistent 403s still reach fallback promptly.
-pub const MAX_RETRY_WINDOW_MS: u64 = 12_000;
+/// 15-30 s unskippable ad delays on fallback clients succeed while clock skew
+/// or persistent 403s still reach fallback.
+pub const MAX_RETRY_WINDOW_MS: u64 = 35_000;
 
 /// Computes a fixed monotonic retry budget (in ms) for Android's progressive
 /// `ChunkedDataSource` when opening a stream. Ready streams still start on the
@@ -142,11 +143,11 @@ impl LoadArgs {
             (Some(v), Some(a)) => (Some(v), Some(a)),
             _ => (None, None),
         };
-        let available_at = [video, audio, c.muxed]
-            .into_iter()
-            .flatten()
-            .filter_map(|f| f.available_at)
-            .max();
+        let available_at = if video.is_some() && audio.is_some() {
+            [video, audio].into_iter().flatten().filter_map(|f| f.available_at).max()
+        } else {
+            c.muxed.and_then(|f| f.available_at)
+        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -252,7 +253,27 @@ mod tests {
         assert!(7_000 < window);
         assert!(9_000 < window);
         assert!(10_000 >= window);
-        // Far-future timestamps (clock skew) are capped at 12 s so fallback still runs.
+        // Unskippable 29 s pre-roll delays on tv_samsung fallback are honored.
+        assert_eq!(retry_window_ms(Some(1029), 1000), 30_000);
+        // Far-future timestamps (clock skew) are capped at 35 s so fallback still runs.
         assert_eq!(retry_window_ms(Some(9999), 1000), MAX_RETRY_WINDOW_MS);
+    }
+
+    #[test]
+    fn load_args_ignores_unused_muxed_available_at() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut muxed = f("18", Some(360), Some("avc1.42001E"), Some("mp4a.40.2"), "mp4", 484.0);
+        muxed.available_at = Some(now + 25);
+        let r = resolved(vec![
+            f("137", Some(1080), Some("avc1.640028"), None, "mp4", 1769.0),
+            f("140", None, None, Some("mp4a.40.2"), "m4a", 129.0),
+            muxed,
+        ]);
+        let c = choose(&r, 1080);
+        let args = LoadArgs::new("abc", &r, &c);
+        assert_eq!(args.retry_window_ms, MIN_RETRY_WINDOW_MS);
     }
 }

@@ -826,6 +826,7 @@ object VideoPlayer {
             emit(
                 "error",
                 JSONObject()
+                    .put("id", player?.currentMediaItem?.mediaId ?: "")
                     .put("message", error.message ?: error.errorCodeName)
                     .put("code", error.errorCodeName)
                     .put("position", (player?.currentPosition ?: 0) / 1000.0),

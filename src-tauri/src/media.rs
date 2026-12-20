@@ -164,6 +164,7 @@ impl StreamCache {
                 if let Ok(Some(stream)) = ytdlp.resolve_official(id).await {
                     return Ok(Cached::new(stream));
                 }
+                return ytdlp.resolve_default_clients(id).await.map(Cached::new);
             }
             ytdlp.resolve(id).await.map(Cached::new)
         }).await?;

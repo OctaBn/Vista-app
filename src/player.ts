@@ -20,7 +20,7 @@ export type PlayerEvent =
   | { type: "state"; state: PlayerState }
   | { type: "time"; position: number; duration: number | null }
   | { type: "skip"; category: string }
-  | { type: "error"; message: string; code?: string; position: number }
+  | { type: "error"; id?: string; message: string; code?: string; position: number }
   | { type: "fullscreen"; on: boolean }
   | { type: "pip"; on: boolean }
   | { type: "quality"; quality: number }
