@@ -76,9 +76,12 @@ impl Downloads {
 
     pub fn enqueue(&self, id: &str) {
         let mut queue = self.queue.lock().unwrap();
-        if !queue.iter().any(|q| q == id) && self.current.lock().unwrap().as_deref() != Some(id) {
+        let current = self.current.lock().unwrap();
+        let cancelling = self.cancel.lock().unwrap().as_deref() == Some(id);
+        if !queue.iter().any(|q| q == id) && (current.as_deref() != Some(id) || cancelling) {
             queue.push_back(id.to_string());
         }
+        drop(current);
         drop(queue);
         self.wake.notify_one();
     }
@@ -257,7 +260,7 @@ async fn download_streams(app: &AppHandle, item: &db::Download) -> Result<(), St
         (_, _, Some(m)) => vec![(m, "both")],
         _ => return Err("No stream of this video can be downloaded.".into()),
     };
-    let total: u64 = parts.iter().filter_map(|(f, _)| f.size).sum();
+    let total: u64 = parts.iter().try_fold(0u64, |acc, (f, _)| f.size.map(|s| acc + s)).unwrap_or(0);
     let mut done_before = 0;
     let mut files = Vec::new();
     for (format, kind) in parts {
@@ -321,6 +324,15 @@ async fn fetch_to_file(
         let resp = req.header(reqwest::header::RANGE, format!("bytes={pos}-{end}")).send().await;
         let resp = match resp {
             Ok(r) if r.status() == 416 => break,
+            Ok(r) if r.status() == reqwest::StatusCode::OK && pos > 0 => {
+                // Server ignored Range and sent byte 0; never append onto a partial file.
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS {
+                    return Err("YouTube refused to resume this download.".into());
+                }
+                tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt))).await;
+                continue;
+            }
             Ok(r) if r.status().is_success() => r,
             // Fresh URLs answer 403 for a moment; the network may drop too.
             other => {
@@ -343,7 +355,17 @@ async fn fetch_to_file(
                 .and_then(|v| v.rsplit('/').next())
                 .and_then(|v| v.parse().ok());
         }
-        let bytes = resp.bytes().await.map_err(|e| format!("Download stopped: {e}"))?;
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS {
+                    return Err(format!("Download stopped: {e}"));
+                }
+                tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt))).await;
+                continue;
+            }
+        };
         if bytes.is_empty() {
             break;
         }

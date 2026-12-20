@@ -93,6 +93,8 @@ pub struct Resolved {
     pub chapters: Vec<Chapter>,
     pub live: bool,
     pub resolved_at: Instant,
+    /// True when the official fallback copy answered instead of the bundled fork.
+    pub from_official: bool,
 }
 
 /// The JSON a run printed, or the most useful line of its error output.
@@ -151,7 +153,7 @@ fn parse_format(f: &Value) -> Option<Format> {
     })
 }
 
-fn parse_resolved(info: &Value) -> Result<Resolved, String> {
+pub(super) fn parse_resolved(info: &Value) -> Result<Resolved, String> {
     let formats: Vec<Format> = info["formats"]
         .as_array()
         .into_iter()
@@ -160,6 +162,9 @@ fn parse_resolved(info: &Value) -> Result<Resolved, String> {
         .collect();
     if formats.is_empty() {
         return Err("yt-dlp found no streams for this video".into());
+    }
+    if !formats.iter().any(|f| f.has_video() || f.has_audio() || f.protocol.starts_with("m3u8")) {
+        return Err("yt-dlp found no stream Vista can play for this video.".into());
     }
     // Every format carries the same headers; the top-level copy is the chosen one's.
     let headers_of = |v: &Value| -> Vec<(String, String)> {
@@ -194,6 +199,7 @@ fn parse_resolved(info: &Value) -> Result<Resolved, String> {
         chapters,
         live: info["is_live"].as_bool().unwrap_or(false),
         resolved_at: Instant::now(),
+        from_official: false,
     })
 }
 
@@ -203,11 +209,32 @@ impl YtDlp {
         // Keep all formats (including live manifests and fallback headers), but
         // don't send thumbnails, subtitles and other page data through Android.
         #[cfg(target_os = "android")]
-        let args = ["--print", "%(.{formats,http_headers,duration,chapters,is_live})j", "--no-playlist", &url];
+        {
+            let args = ["--print", "%(.{formats,http_headers,duration,chapters,is_live})j", "--no-playlist", &url];
+            self.resolve_with_fallback(&args).await
+        }
         #[cfg(desktop)]
-        let args = ["-j", "--no-playlist", &url];
-        let info = self.run_json(&args).await?;
-        parse_resolved(&info)
+        {
+            let args = ["-j", "--no-playlist", &url];
+            let info = self.run_json(&args).await?;
+            parse_resolved(&info)
+        }
+    }
+
+    /// Tries the official copy directly once (Android only, after a fresh fork
+    /// stream URL hits CDN 403). Returns `Ok(None)` when unavailable.
+    pub async fn resolve_official(&self, video_id: &str) -> Result<Option<Resolved>, String> {
+        #[cfg(target_os = "android")]
+        {
+            let url = format!("https://www.youtube.com/watch?v={video_id}");
+            let args = ["--print", "%(.{formats,http_headers,duration,chapters,is_live})j", "--no-playlist", &url];
+            self.resolve_official_only(&args).await
+        }
+        #[cfg(desktop)]
+        {
+            let _ = video_id;
+            Ok(None)
+        }
     }
 }
 

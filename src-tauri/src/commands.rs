@@ -144,19 +144,25 @@ pub async fn play(
     if !media::valid_video_id(&video.id) {
         return Err("bad video id".into());
     }
-    *state.playing.lock().unwrap() = video.id.clone();
+    let seq = state.play_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let try_official = fresh && state.streams.was_fresh_fork(&video.id);
     if fresh {
         state.streams.invalidate(&video.id);
     }
     // A downloaded video plays from its files, without asking yt-dlp.
     let saved = db::download(&state.db.lock().unwrap(), &video.id).map_err(err)?;
     if let Some(files) = saved.as_ref().and_then(|d| state.downloads.files(d)) {
-        return play_saved(&app, &state, video, files, start, &skip).await;
+        return play_saved(&app, &state, video, files, start, &skip, seq).await;
     }
-    let (resolved, segments) = tokio::join!(
-        state.streams.get(&state.ytdlp, &video.id),
-        extras::segments(&state.http, &video.id, &skip)
-    );
+    let resolve = async {
+        if try_official {
+            if let Some(r) = state.streams.get_official(&state.ytdlp, &video.id).await? {
+                return Ok(r);
+            }
+        }
+        state.streams.get(&state.ytdlp, &video.id).await
+    };
+    let (resolved, segments) = tokio::join!(resolve, extras::segments(&state.http, &video.id, &skip));
     let resolved = resolved?;
     let segments = segments.unwrap_or_default();
     let choice = player::choose(&resolved, quality);
@@ -192,12 +198,15 @@ pub async fn play(
     args.channel = video.channel.clone();
     args.artwork = video.thumbnail.clone();
     args.segments = segments;
-    // Fresh stream URLs are refused for a moment.
-    let age = resolved.resolved_at.elapsed();
-    if age < media::URL_WARMUP {
-        tokio::time::sleep(media::URL_WARMUP - age).await;
+    // Fresh stream URLs are refused for a moment on desktop and HLS; Android
+    // progressive playback uses ChunkedDataSource which already retries 403s.
+    if cfg!(desktop) || args.hls_url.is_some() {
+        let age = resolved.resolved_at.elapsed();
+        if age < media::URL_WARMUP {
+            tokio::time::sleep(media::URL_WARMUP - age).await;
+        }
     }
-    if *state.playing.lock().unwrap() != video.id {
+    if state.play_seq.load(std::sync::atomic::Ordering::SeqCst) != seq {
         return Err(SUPERSEDED.into());
     }
     load_native(&app, args).await?;
@@ -211,6 +220,7 @@ async fn play_saved(
     files: Vec<std::path::PathBuf>,
     start: f64,
     skip: &[String],
+    seq: u64,
 ) -> CmdResult<PlayInfo> {
     // Offline, SponsorBlock can't answer; don't keep the video waiting for it.
     let segments = tokio::time::timeout(std::time::Duration::from_secs(3), extras::segments(&state.http, &video.id, skip))
@@ -235,6 +245,9 @@ async fn play_saved(
     } else {
         args.muxed_url = Some(path(&files[0]));
     }
+    if state.play_seq.load(std::sync::atomic::Ordering::SeqCst) != seq {
+        return Err(SUPERSEDED.into());
+    }
     load_native(app, args).await?;
     Ok(PlayInfo {
         duration: video.duration,
@@ -256,7 +269,7 @@ pub fn prefetch(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
-            let Ok(_slot) = state.prefetch_slots.acquire().await else { return };
+            let Ok(_slot) = state.prefetch_slots.try_acquire() else { return };
             if state.streams.contains(&id) || db::download(&state.db.lock().unwrap(), &id).ok().flatten().is_some_and(|d| d.done) {
                 return;
             }
@@ -284,7 +297,10 @@ async fn load_native(_app: &AppHandle, _args: LoadArgs) -> CmdResult<()> {
 /// seconds), "rate", "show", "hide", "stop", "background" and "pip" (1 or 0).
 /// Desktop pages control their own <video> element instead.
 #[tauri::command]
-pub async fn player_command(app: AppHandle, command: String, value: Option<f64>) -> CmdResult<()> {
+pub async fn player_command(app: AppHandle, state: State<'_, AppState>, command: String, value: Option<f64>) -> CmdResult<()> {
+    if command == "stop" {
+        state.play_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     #[cfg(target_os = "android")]
     {
         use tauri_plugin_vista_android::VistaAndroidExt;
@@ -644,12 +660,16 @@ pub fn download_add(app: AppHandle, state: State<'_, AppState>, video: Video, qu
         return Err("Live streams can't be downloaded.".into());
     }
     let conn = state.db.lock().unwrap();
-    db::download_add(&conn, &video, quality).map_err(err)?;
-    if db::download(&conn, &video.id).map_err(err)?.is_some_and(|d| d.done && state.downloads.files(&d).is_none()) {
-        // Its files went missing: download it again.
-        db::download_remove(&conn, &video.id).map_err(err)?;
-        db::download_add(&conn, &video, quality).map_err(err)?;
+    if let Some(existing) = db::download(&conn, &video.id).map_err(err)? {
+        if existing.done && state.downloads.files(&existing).is_some() {
+            return Ok(());
+        }
+        if existing.done {
+            // Its files went missing: download it again.
+            db::download_remove(&conn, &video.id).map_err(err)?;
+        }
     }
+    db::download_add(&conn, &video, quality).map_err(err)?;
     state.downloads.enqueue(&video.id);
     let _ = app.emit("downloads-changed", ());
     Ok(())
@@ -874,7 +894,9 @@ pub fn spawn_complete_subscriptions(app: AppHandle) {
         {
             let conn = state.db.lock().unwrap();
             for c in &found {
-                let _ = db::subscribe(&conn, c);
+                if db::is_subscribed(&conn, &c.id).unwrap_or(false) {
+                    let _ = db::subscribe(&conn, c);
+                }
             }
         }
         let _ = app.emit("subscriptions-changed", ());

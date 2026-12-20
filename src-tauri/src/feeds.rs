@@ -119,7 +119,7 @@ pub fn parse_time(s: &str) -> Option<i64> {
     let offset = match s.as_bytes().last()? {
         b'Z' => 0,
         _ => {
-            let o = &s[s.len().checked_sub(6)?..];
+            let o = s.get(s.len().checked_sub(6)?..)?;
             let sign = if o.starts_with('-') { -1 } else { 1 };
             sign * (o.get(1..3)?.parse::<i64>().ok()? * 3600 + o.get(4..6)?.parse::<i64>().ok()? * 60)
         }

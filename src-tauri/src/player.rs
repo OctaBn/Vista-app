@@ -156,7 +156,7 @@ mod tests {
     }
 
     fn resolved(formats: Vec<Format>) -> Resolved {
-        Resolved { formats, headers: vec![], duration: None, chapters: vec![], live: false, resolved_at: Instant::now() }
+        Resolved { formats, headers: vec![], duration: None, chapters: vec![], live: false, resolved_at: Instant::now(), from_official: false }
     }
 
     #[test]

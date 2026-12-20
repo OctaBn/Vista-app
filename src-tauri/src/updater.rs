@@ -131,12 +131,19 @@ pub async fn download(app: &AppHandle, http: &reqwest::Client, release: &Release
     let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
+    let mut last_emitted = 0u64;
     let mut body = resp.bytes_stream();
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|e| format!("Download failed: {e}"))?;
         hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(io)?;
         downloaded += chunk.len() as u64;
+        if downloaded - last_emitted >= 256 * 1024 || (total > 0 && downloaded >= total) {
+            last_emitted = downloaded;
+            let _ = app.emit("update-progress", Progress { downloaded, total });
+        }
+    }
+    if downloaded != last_emitted {
         let _ = app.emit("update-progress", Progress { downloaded, total });
     }
     file.flush().await.map_err(io)?;

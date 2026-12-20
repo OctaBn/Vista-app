@@ -42,6 +42,7 @@ fn url_expiry(url: &str) -> Option<u64> {
 struct Cached {
     stream: Arc<Resolved>,
     expiry: Option<u64>,
+    fetched_at: u64,
 }
 
 impl Cached {
@@ -58,13 +59,15 @@ impl Cached {
             .filter_map(url_expiry)
             .filter(|&t| t > now)
             .min();
-        Self { stream: Arc::new(stream), expiry }
+        Self { stream: Arc::new(stream), expiry, fetched_at: now }
     }
 
     fn fresh(&self, now: u64) -> bool {
         let stream = &self.stream;
         let ttl = if stream.live { Duration::from_secs(90) } else { STREAM_TTL };
-        stream.resolved_at.elapsed() < ttl && self.expiry.is_none_or(|t| t > now.saturating_add(60))
+        stream.resolved_at.elapsed() < ttl
+            && now.saturating_sub(self.fetched_at) < ttl.as_secs()
+            && self.expiry.is_none_or(|t| t > now.saturating_add(60))
     }
 }
 
@@ -116,92 +119,33 @@ impl StreamCache {
         Ok(cached.stream.clone())
     }
 
+    /// True if `id` currently holds a recently resolved (< 5 min) stream from
+    /// the bundled fork, meaning a CDN 403 likely reflects a broken fork signature.
+    pub fn was_fresh_fork(&self, id: &str) -> bool {
+        self.map.lock().unwrap().get(id).and_then(|e| e.cell.get()).is_some_and(|c| {
+            !c.stream.from_official && c.stream.resolved_at.elapsed() < Duration::from_secs(5 * 60)
+        })
+    }
+
+    /// Resolves `id` via the official fallback copy once (if installed) and
+    /// stores the result in the cache. Returns `Ok(None)` when no official copy exists.
+    pub async fn get_official(&self, ytdlp: &YtDlp, id: &str) -> Result<Option<Arc<Resolved>>, String> {
+        let Some(resolved) = ytdlp.resolve_official(id).await? else {
+            return Ok(None);
+        };
+        let cached = Cached::new(resolved);
+        let stream = cached.stream.clone();
+        let cell = self.lookup(id.to_string());
+        let _ = cell.set(cached);
+        Ok(Some(stream))
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.map.lock().unwrap().get(id).is_some_and(|e| e.reusable(now_secs()))
     }
 
     pub fn invalidate(&self, id: &str) {
         self.map.lock().unwrap().remove(id);
-    }
-}
-
-#[cfg(test)]
-mod stream_tests {
-    use super::*;
-
-    fn stream(url: &str) -> Resolved {
-        Resolved {
-            formats: vec![crate::ytdlp::Format {
-                url: url.into(),
-                ..Default::default()
-            }],
-            duration: None,
-            chapters: Vec::new(),
-            live: false,
-            headers: Vec::new(),
-            resolved_at: Instant::now(),
-        }
-    }
-
-    #[test]
-    fn checks_expiry_with_a_minute_to_spare() {
-        let now = 1_800_000_000;
-        let link = |expire: u64| stream(&format!("https://cdn/video?id=1&expire={expire}&itag=2"));
-        let cached = Cached::fetched_at(link(now + 300), now);
-        assert!(cached.fresh(now + 239));
-        assert!(!cached.fresh(now + 240));
-        // Under a minute left: looked up again at once, not kept for hours.
-        assert!(!Cached::fetched_at(link(now + 30), now).fresh(now));
-        assert!(!Cached::fetched_at(link(now + 60), now).fresh(now));
-        assert!(Cached::fetched_at(link(now + 61), now).fresh(now));
-        // A clock far ahead of YouTube's must not expire every link at once.
-        assert!(Cached::fetched_at(link(now), now).fresh(now));
-        assert!(Cached::fetched_at(link(300), now).fresh(now));
-        assert!(Cached::new(link(300)).fresh(now_secs()));
-        // A past expiry on one URL must not hide another's that is about to pass.
-        for (file, manifest) in [(now - 1, now + 30), (now + 30, now - 1)] {
-            let mut mixed = link(file);
-            mixed.formats[0].manifest_url = Some(format!("https://cdn/expire/{manifest}/index"));
-            let cached = Cached::fetched_at(mixed, now);
-            assert_eq!(cached.expiry, Some(now + 30));
-            assert!(!cached.fresh(now));
-        }
-        assert_eq!(url_expiry("https://cdn/expire/456/index?foo=1"), Some(456));
-        assert_eq!(url_expiry("https://cdn/file?expire=unknown"), None);
-        let mut live = stream("https://cdn/video?expire=500");
-        live.formats[0].manifest_url = Some("https://cdn/expire/400/index".into());
-        live.live = true;
-        live.resolved_at -= Duration::from_secs(91);
-        let cached = Cached::fetched_at(live, 0);
-        assert_eq!(cached.expiry, Some(400));
-        assert!(!cached.fresh(0));
-    }
-
-    #[test]
-    fn shares_pending_and_completed_lookups_but_retries_after_failure() {
-        let cache = StreamCache::default();
-        let key = "video".to_string();
-        let pending = cache.lookup(key.clone());
-        assert!(Arc::ptr_eq(&pending, &cache.lookup(key.clone())));
-        drop(pending);
-        assert!(!cache.contains("video"));
-        let ready = cache.lookup(key.clone());
-        assert!(ready.set(Cached::new(stream("https://cdn/video"))).is_ok());
-        assert!(Arc::ptr_eq(&ready, &cache.lookup(key.clone())));
-        cache.invalidate("video");
-        assert!(!cache.contains("video"));
-    }
-
-    #[test]
-    fn caps_the_cache_without_evicting_active_lookups() {
-        let cache = StreamCache::default();
-        let pending = cache.lookup("video".to_string());
-        for i in 0..MAX_STREAMS + 2 {
-            let cell = cache.lookup(i.to_string());
-            assert!(cell.set(Cached::new(stream("https://cdn/video"))).is_ok());
-        }
-        assert_eq!(cache.map.lock().unwrap().len(), MAX_STREAMS);
-        assert!(Arc::ptr_eq(&pending, &cache.lookup("video".to_string())));
     }
 }
 
@@ -384,11 +328,25 @@ async fn serve_remote_image(state: &AppState, url: &str) -> Result<Response<Vec<
     }
     let path = state.image_cache.path_for(url);
     let bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => {
             let _slot = state.image_cache.fetch_slots.acquire().await;
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                if !bytes.is_empty() {
+                    return Ok(base(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, sniff_image(&bytes))
+                        .header(header::CACHE_CONTROL, "max-age=604800")
+                        .body(bytes)
+                        .unwrap());
+                }
+            }
             let bytes = fetch_image(&state.http, url).await?;
-            let _ = tokio::fs::write(&path, &bytes).await;
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!("part-{n}"));
+            if tokio::fs::write(&tmp, &bytes).await.is_err() || tokio::fs::rename(&tmp, &path).await.is_err() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
             bytes
         }
     };
@@ -468,5 +426,88 @@ impl ImageCache {
                 total -= len;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn stream(url: &str) -> Resolved {
+        Resolved {
+            formats: vec![crate::ytdlp::Format {
+                url: url.into(),
+                ..Default::default()
+            }],
+            duration: None,
+            chapters: Vec::new(),
+            live: false,
+            headers: Vec::new(),
+            resolved_at: Instant::now(),
+            from_official: false,
+        }
+    }
+
+    #[test]
+    fn checks_expiry_with_a_minute_to_spare() {
+        let now = 1_800_000_000;
+        let link = |expire: u64| stream(&format!("https://cdn/video?id=1&expire={expire}&itag=2"));
+        let cached = Cached::fetched_at(link(now + 300), now);
+        assert!(cached.fresh(now + 239));
+        assert!(!cached.fresh(now + 240));
+        // Under a minute left: looked up again at once, not kept for hours.
+        assert!(!Cached::fetched_at(link(now + 30), now).fresh(now));
+        assert!(!Cached::fetched_at(link(now + 60), now).fresh(now));
+        assert!(Cached::fetched_at(link(now + 61), now).fresh(now));
+        // A clock far ahead of YouTube's must not expire every link at once.
+        assert!(Cached::fetched_at(link(now), now).fresh(now));
+        assert!(Cached::fetched_at(link(300), now).fresh(now));
+        assert!(Cached::new(link(300)).fresh(now_secs()));
+        // Wall-clock TTL catches deep sleep even when `Instant` did not advance.
+        assert!(!Cached::fetched_at(stream("https://cdn/video"), now).fresh(now + STREAM_TTL.as_secs()));
+        // A past expiry on one URL must not hide another's that is about to pass.
+        for (file, manifest) in [(now - 1, now + 30), (now + 30, now - 1)] {
+            let mut mixed = link(file);
+            mixed.formats[0].manifest_url = Some(format!("https://cdn/expire/{manifest}/index"));
+            let cached = Cached::fetched_at(mixed, now);
+            assert_eq!(cached.expiry, Some(now + 30));
+            assert!(!cached.fresh(now));
+        }
+        assert_eq!(url_expiry("https://cdn/expire/456/index?foo=1"), Some(456));
+        assert_eq!(url_expiry("https://cdn/file?expire=unknown"), None);
+        let mut live = stream("https://cdn/video?expire=500");
+        live.formats[0].manifest_url = Some("https://cdn/expire/400/index".into());
+        live.live = true;
+        live.resolved_at -= Duration::from_secs(91);
+        let cached = Cached::fetched_at(live, 0);
+        assert_eq!(cached.expiry, Some(400));
+        assert!(!cached.fresh(0));
+    }
+
+    #[test]
+    fn shares_pending_and_completed_lookups_but_retries_after_failure() {
+        let cache = StreamCache::default();
+        let key = "video".to_string();
+        let pending = cache.lookup(key.clone());
+        assert!(Arc::ptr_eq(&pending, &cache.lookup(key.clone())));
+        drop(pending);
+        assert!(!cache.contains("video"));
+        let ready = cache.lookup(key.clone());
+        assert!(ready.set(Cached::new(stream("https://cdn/video"))).is_ok());
+        assert!(Arc::ptr_eq(&ready, &cache.lookup(key.clone())));
+        cache.invalidate("video");
+        assert!(!cache.contains("video"));
+    }
+
+    #[test]
+    fn caps_the_cache_without_evicting_active_lookups() {
+        let cache = StreamCache::default();
+        let pending = cache.lookup("video".to_string());
+        for i in 0..MAX_STREAMS + 2 {
+            let cell = cache.lookup(i.to_string());
+            assert!(cell.set(Cached::new(stream("https://cdn/video"))).is_ok());
+        }
+        assert_eq!(cache.map.lock().unwrap().len(), MAX_STREAMS);
+        assert!(Arc::ptr_eq(&pending, &cache.lookup("video".to_string())));
     }
 }

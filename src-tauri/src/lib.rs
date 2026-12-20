@@ -11,6 +11,7 @@ mod updater;
 mod youtube;
 mod ytdlp;
 
+use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -71,8 +72,8 @@ pub struct AppState {
     pub feed_lock: tokio::sync::Mutex<()>,
     /// One recommendations refresh at a time.
     pub recs_lock: tokio::sync::Mutex<()>,
-    /// The video most recently asked to play; a slower, earlier request must not replace it.
-    pub playing: Mutex<String>,
+    /// Incremented on every play or stop; a slower, earlier request must not replace it.
+    pub play_seq: AtomicU64,
     /// Caps background yt-dlp runs that prepare videos before they're tapped.
     pub prefetch_slots: tokio::sync::Semaphore,
     pub downloads: downloads::Downloads,
@@ -120,7 +121,7 @@ pub fn run() {
                 image_cache: media::ImageCache::new(app.path().app_cache_dir()?.join("avatars")),
                 feed_lock: tokio::sync::Mutex::new(()),
                 recs_lock: tokio::sync::Mutex::new(()),
-                playing: Mutex::new(String::new()),
+                play_seq: AtomicU64::new(0),
                 prefetch_slots: tokio::sync::Semaphore::new(1),
                 downloads: downloads::Downloads::new(data_dir.join("downloads"), pending),
             });

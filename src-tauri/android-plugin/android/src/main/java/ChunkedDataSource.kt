@@ -8,6 +8,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import java.io.InterruptedIOException
 
 /**
  * Reads a YouTube stream in 10 MB requests (what yt-dlp uses too): YouTube's
@@ -47,7 +48,12 @@ class ChunkedDataSource(private val upstream: HttpDataSource) : DataSource {
             } catch (e: HttpDataSource.InvalidResponseCodeException) {
                 upstream.close()
                 if (e.responseCode != 403 || ++attempt >= RETRIES) throw e
-                Thread.sleep(500L * attempt)
+                try {
+                    Thread.sleep(500L * attempt)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException("interrupted")
+                }
             }
         }
         if (end < 0) end = totalLength() ?: -1L
@@ -69,17 +75,20 @@ class ChunkedDataSource(private val upstream: HttpDataSource) : DataSource {
             upstreamOpen = false
             openChunk()
         }
-        var read = upstream.read(buffer, offset, minOf(length.toLong(), leftInChunk).toInt())
+        val ask = if (leftInChunk == C.LENGTH_UNSET.toLong()) length else minOf(length.toLong(), leftInChunk).toInt()
+        var read = upstream.read(buffer, offset, ask)
         if (read == C.RESULT_END_OF_INPUT) {
             // The server sent less than asked; carry on from where it stopped.
             if (end < 0 || position >= end) return C.RESULT_END_OF_INPUT
             upstream.close()
+            upstreamOpen = false
             openChunk()
-            read = upstream.read(buffer, offset, minOf(length.toLong(), leftInChunk).toInt())
+            val retryAsk = if (leftInChunk == C.LENGTH_UNSET.toLong()) length else minOf(length.toLong(), leftInChunk).toInt()
+            read = upstream.read(buffer, offset, retryAsk)
             if (read == C.RESULT_END_OF_INPUT) return read
         }
         position += read
-        leftInChunk -= read
+        if (leftInChunk != C.LENGTH_UNSET.toLong()) leftInChunk -= read
         return read
     }
 

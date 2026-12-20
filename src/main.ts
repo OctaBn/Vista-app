@@ -485,7 +485,7 @@ function drawQueue() {
   box.hidden = !queue.length;
   if (!queue.length) return;
   const list = el(`<div class="list compact-list"></div>`);
-  queue.forEach((v, i) =>
+  queue.forEach((v) =>
     list.append(
       videoCard(v, {
         compact: true,
@@ -494,7 +494,7 @@ function drawQueue() {
             label: "Remove from queue",
             icon: "close",
             run: () => {
-              queue.splice(i, 1);
+              queue = queue.filter((q) => q.id !== v.id);
               saveQueue();
             },
           },
@@ -1249,16 +1249,18 @@ const PULL_REFRESH = 70;
     },
     { passive: true },
   );
-  viewEl.addEventListener("touchend", () => {
+  const finishPull = (trigger: boolean) => {
     if (y0 === null) return;
     const page = top().el as any;
-    if (dy > PULL_REFRESH && page.check) void page.check();
+    if (trigger && dy > PULL_REFRESH && page.check) void page.check();
     y0 = null;
     dy = 0;
     pull.style.transition = "opacity 0.2s, transform 0.2s";
     draw();
     window.setTimeout(() => (pull.style.transition = ""), 200);
-  });
+  };
+  viewEl.addEventListener("touchend", () => finishPull(true));
+  viewEl.addEventListener("touchcancel", () => finishPull(false));
 }
 
 // ---- subscriptions ---------------------------------------------------------
@@ -1364,8 +1366,9 @@ function renderChannel(id: string, known?: Channel): HTMLElement {
       const view = await api.channel(id);
       channel = view.channel;
       drawHead(view.channel, view.description, view.subscribed);
-      if (top().route.kind === "channel") {
-        (top().route as { channel?: Channel }).channel = view.channel;
+      const cur = top().route;
+      if (cur.kind === "channel" && cur.id === id) {
+        cur.channel = view.channel;
         drawTopbar();
       }
       if (!view.videos.items.length) list.append(el(`<div class="empty"><p>This channel has no videos.</p></div>`));
@@ -2160,6 +2163,7 @@ interface Current {
 let current: Current | null = null;
 let watchOpen = false;
 let token = 0;
+let playToken = 0;
 let lastSaved = 0;
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
@@ -2195,6 +2199,7 @@ function minimizeWatch() {
 function closeVideo() {
   saveProgress();
   token++;
+  playToken++;
   current = null;
   nextPrefetch.update();
   player.stop();
@@ -2240,6 +2245,7 @@ async function openVideo(v: Video, startAt?: number) {
   saveProgress();
   closeComments();
   const myToken = ++token;
+  playToken++;
   current = { video: v, token: myToken, saved: false, retried: false, ended: false };
   player.stop();
   expandWatch();
@@ -2253,21 +2259,25 @@ async function openVideo(v: Video, startAt?: number) {
   } catch {
     // Starts from the beginning.
   }
+  if (myToken !== token) return;
   if (startAt !== undefined) start = startAt;
   void loadWatchInfo(v, myToken);
   void startPlayback(v, start, myToken);
 }
 
 async function startPlayback(v: Video, start: number, myToken: number, quality = settings.quality, fresh = false) {
+  if (myToken !== token || !current) return;
+  const myPlay = ++playToken;
   setOverlay(`<img class="slot-thumb" alt="" src="${esc(sharpThumb(v.thumbnail))}" />${spinner("Getting the video…")}`);
   // On first launch, the worker may still be unpacking Python.
   const slow = window.setTimeout(() => {
+    if (myPlay !== playToken) return;
     const text = overlayEl.querySelector(".loading");
     if (text) text.lastChild!.textContent = "Still working… the first video takes longer.";
   }, 9000);
   try {
     const info = await player.start(v, quality, start, slotEl, fresh);
-    if (myToken !== token || !current) return;
+    if (myToken !== token || myPlay !== playToken || !current) return;
     current.info = info;
     setOverlay(null);
     if (!watchOpen) player.setVisible(false);
@@ -2275,7 +2285,7 @@ async function startPlayback(v: Video, start: number, myToken: number, quality =
     prepareNext();
   } catch (e) {
     const text = message(e);
-    if (text === "superseded" || myToken !== token) return;
+    if (text === "superseded" || myToken !== token || myPlay !== playToken) return;
     player.setVisible(false);
     setOverlay(`<img class="slot-thumb dim" alt="" src="${esc(v.thumbnail)}" /><div class="slot-error"><p>${esc(text)}</p><button class="btn">Try again</button></div>`, () =>
       void startPlayback(v, start, myToken, quality, true),
@@ -2473,25 +2483,41 @@ function commentEl(c: Comment): HTMLElement {
       </div>
     </div>`);
   const repliesBtn = box.querySelector<HTMLElement>(".replies");
+  let loadingReplies = false;
   repliesBtn?.addEventListener("click", async () => {
     const list = box.querySelector<HTMLElement>(".replies-list")!;
+    if (loadingReplies) return;
     if (list.childElementCount) {
       list.replaceChildren();
       return;
     }
+    loadingReplies = true;
     list.innerHTML = spinner();
     let token: string | null = c.replies;
-    list.replaceChildren();
-    // Replies come a few at a time; fetch them all (threads rarely run long).
-    for (let i = 0; token && i < 10; i++) {
-      try {
-        const part = await api.comments(token);
-        list.append(...part.items.map(commentEl));
-        token = part.next;
-      } catch (e) {
-        list.append(errorBox(message(e)));
-        break;
+    let cleared = false;
+    try {
+      // Replies come a few at a time; fetch them all (threads rarely run long).
+      for (let i = 0; token && i < 10; i++) {
+        try {
+          const part = await api.comments(token);
+          if (!cleared) {
+            list.replaceChildren();
+            cleared = true;
+          }
+          list.append(...part.items.map(commentEl));
+          token = part.next;
+        } catch (e) {
+          if (!cleared) {
+            list.replaceChildren();
+            cleared = true;
+          }
+          list.append(errorBox(message(e)));
+          break;
+        }
       }
+      if (!cleared) list.replaceChildren();
+    } finally {
+      loadingReplies = false;
     }
   });
   return box;
@@ -2629,15 +2655,16 @@ player.on((e) => {
       break;
     case "error": {
       const c = current;
+      const resumeAt = c.info?.live ? 0 : e.position || player.state.position;
       // Stream URLs expire; get fresh ones once and carry on from the same spot.
       if (!c.retried) {
         c.retried = true;
-        void startPlayback(c.video, e.position || player.state.position, c.token, c.info?.quality ?? settings.quality, true);
+        void startPlayback(c.video, resumeAt, c.token, c.info?.quality ?? settings.quality, true);
       } else {
         player.setVisible(false);
         setOverlay(`<div class="slot-error"><p>The video stopped: ${esc(e.message)}</p><button class="btn">Try again</button></div>`, () => {
           c.retried = false;
-          void startPlayback(c.video, player.state.position, c.token, c.info?.quality ?? settings.quality, true);
+          void startPlayback(c.video, c.info?.live ? 0 : player.state.position, c.token, c.info?.quality ?? settings.quality, true);
         });
       }
       break;

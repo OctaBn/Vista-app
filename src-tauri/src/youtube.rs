@@ -352,24 +352,34 @@ fn find_url(text: &str) -> Option<reqwest::Url> {
 
 /// "90", "1m30s" or "1h2m3s" into seconds.
 fn parse_start(t: &str) -> Option<f64> {
-    let t = t.trim_end_matches('s');
-    if let Ok(n) = t.parse::<f64>() {
-        return Some(n);
+    if t.is_empty() {
+        return None;
+    }
+    let trimmed = t.trim_end_matches('s');
+    if let Ok(n) = trimmed.parse::<f64>() {
+        return (n.is_finite() && n >= 0.0).then_some(n);
     }
     let mut total = 0.0;
     let mut num = String::new();
-    for c in t.chars().chain(std::iter::once('s')) {
+    let mut had_unit = false;
+    for c in t.chars() {
         match c {
             '0'..='9' => num.push(c),
             'h' | 'm' | 's' => {
                 let n: f64 = num.parse().ok()?;
                 total += n * match c { 'h' => 3600.0, 'm' => 60.0, _ => 1.0 };
                 num.clear();
+                had_unit = true;
             }
             _ => return None,
         }
     }
-    Some(total)
+    if !num.is_empty() {
+        let n: f64 = num.parse().ok()?;
+        total += n;
+        had_unit = true;
+    }
+    (had_unit && total.is_finite() && total >= 0.0).then_some(total)
 }
 
 /// Links that can be read without asking YouTube.
@@ -909,5 +919,19 @@ mod tests {
         let p = parse_playlist_lockup(&list).unwrap();
         assert_eq!((p.title.as_str(), p.channel.as_str(), p.count.as_deref()), ("Rain", "the bootleg boy", Some("29 videos")));
         assert_eq!(p.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/x/hq720.jpg"));
+    }
+
+    #[test]
+    fn parses_start_timestamps() {
+        assert_eq!(parse_start("90"), Some(90.0));
+        assert_eq!(parse_start("90s"), Some(90.0));
+        assert_eq!(parse_start("2m"), Some(120.0));
+        assert_eq!(parse_start("1h"), Some(3600.0));
+        assert_eq!(parse_start("1h2m"), Some(3720.0));
+        assert_eq!(parse_start("1h2m3s"), Some(3723.0));
+        assert_eq!(parse_start(""), None);
+        assert_eq!(parse_start("NaN"), None);
+        assert_eq!(parse_start("inf"), None);
+        assert_eq!(parse_start("-5"), None);
     }
 }

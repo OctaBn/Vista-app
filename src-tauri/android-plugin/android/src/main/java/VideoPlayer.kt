@@ -204,7 +204,11 @@ object VideoPlayer {
         val owner = activity as? ComponentActivity ?: return
         this.activity = owner
         this.webView = webView
+        shown = false
+        fullscreen = false
+        inPip = false
         view = PlayerView(owner).apply {
+            player = this@VideoPlayer.player
             setBackgroundColor(Color.BLACK)
             setShowNextButton(false)
             setShowPreviousButton(false)
@@ -295,7 +299,6 @@ object VideoPlayer {
                     .apply { if (open != null) setSessionActivity(open) }
                     .build()
                 player = p
-                main.post(ticker)
             }
 
     fun load(args: LoadArgs) {
@@ -314,7 +317,7 @@ object VideoPlayer {
             .build()
         fun item(url: String) = MediaItem.Builder().setUri(url).setMediaId(args.id).setMediaMetadata(metadata).build()
         val chunked = ChunkedDataSource.Factory(http)
-        val files = DefaultDataSource.Factory(activity)
+        val files = DefaultDataSource.Factory(activity.applicationContext)
         // Downloads are paths in the app's folder; everything else comes from YouTube.
         fun progressive(url: String): MediaSource =
             if (url.startsWith("/")) {
@@ -333,7 +336,11 @@ object VideoPlayer {
             LongArray(segments.size) { (segments[it].start * 1000).toLong() },
             BooleanArray(segments.size),
         )
-        p.setMediaSource(source, (args.start * 1000).toLong())
+        if (args.start > 0.0 && args.hlsUrl == null) {
+            p.setMediaSource(source, (args.start * 1000).toLong())
+        } else {
+            p.setMediaSource(source)
+        }
         p.prepare()
         p.playWhenReady = true
         // Lets Android keep the app alive (and show controls) while it plays.
@@ -359,6 +366,7 @@ object VideoPlayer {
             "show" -> setShown(true)
             "hide" -> setShown(false)
             "stop" -> {
+                main.removeCallbacks(ticker)
                 p?.stop()
                 p?.clearMediaItems()
                 segments = emptyList()
@@ -449,6 +457,8 @@ object VideoPlayer {
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             box.keepScreenOn = isPlaying
+            main.removeCallbacks(ticker)
+            if (isPlaying) main.post(ticker)
             updatePip()
             state()
         }
@@ -488,9 +498,9 @@ object VideoPlayer {
     /** Skips SponsorBlock segments as playback reaches them, and reports the time once a second. */
     private val ticker = object : Runnable {
         override fun run() {
-            main.postDelayed(this, 250)
             val p = player ?: return
             if (!p.isPlaying) return
+            main.postDelayed(this, 250)
             val pos = p.currentPosition / 1000.0
             // Only when playback runs into a segment, not when seeking into one.
             val hit = segments.firstOrNull { lastPosition < it.start + 0.5 && pos >= it.start && pos < it.end - 0.5 }

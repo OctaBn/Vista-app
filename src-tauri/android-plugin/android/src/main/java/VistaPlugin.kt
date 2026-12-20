@@ -83,7 +83,7 @@ class DownloadArgs {
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")])
 class VistaPlugin(private val activity: Activity) : Plugin(activity) {
     // yt-dlp runs take seconds; commands arrive on the main thread.
-    private val worker = Executors.newCachedThreadPool()
+    private val worker = Executors.newFixedThreadPool(4)
 
     @Volatile
     private var initialized = false
