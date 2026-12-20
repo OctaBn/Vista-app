@@ -278,8 +278,8 @@ impl YtDlp {
         let cache = self.cache.to_string_lossy();
         // For 001 players yt-dlp's embed ES6 script is smaller to prepare.
         // Keep its other defaults, including exceptions for specific players.
-        const NORMAL: &str = "youtube:skip=dash,translated_subs";
-        const COMPACT: &str = "youtube:skip=dash,translated_subs;player_js_variant=default,001>embed_es6_tcl";
+        const NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs";
+        const COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_js_variant=default,001>embed_es6_tcl";
         let run = async |options: &str| {
             let plugins = self.plugin_dir.as_deref().map(|d| ["--plugin-dirs", d]);
             let args: Vec<String> = super::BASE_ARGS
