@@ -983,6 +983,14 @@ function renderSearch(query: string): HTMLElement {
         list.replaceChildren(el(`<div class="empty"><p>Nothing found for “${esc(query)}”.</p></div>`));
       }
       appendVideos(list, results.videos);
+      // Start preparing the first search result while the user is browsing.
+      // Never spend mobile data on this extra lookup.
+      const first = results.videos[0];
+      if (first && settings.prefetch && page.isConnected && !watchOpen) {
+        void api.unmetered().then((wifi) => {
+          if (wifi && page.isConnected && !watchOpen) prefetch([first.id]);
+        }).catch(() => {});
+      }
       next = results.next;
     } else if (next) {
       const results = await api.search(query, next);

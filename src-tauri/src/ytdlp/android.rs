@@ -3,7 +3,7 @@
 //! beside it for videos the bundled one can't read (`official`).
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -36,6 +36,7 @@ pub struct YtDlp {
     version: OnceCell<String>,
     /// Last time `challenge-solver` was cleared on a fork solving error.
     last_cache_wipe: Mutex<Option<Instant>>,
+    cache_users: Arc<RwLock<()>>,
 }
 
 /// YouTube replaces its player every week or two; prepared copies of old
@@ -72,6 +73,7 @@ impl YtDlp {
             last_used: Mutex::new(None),
             version: OnceCell::new(),
             last_cache_wipe: Mutex::new(None),
+            cache_users: Arc::default(),
             plugin_dir: install_plugin(&bin_dir),
             worker: install_worker(&bin_dir),
         }
@@ -185,15 +187,7 @@ impl YtDlp {
         if !self.official.worth_trying(&release.version) {
             return Ok(());
         }
-        let (sums, bytes) = official::download(http, &release).await?;
-        let sha256 = match official::expected_sha256(&release, &sums) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("official yt-dlp {} skipped: {e}", release.version);
-                self.official.mark_failed(&release.version);
-                return Ok(());
-            }
-        };
+        let (sha256, bytes) = official::download(http, &release).await?;
         let check = |part: PathBuf| async move {
             let archive = part.to_string_lossy().into_owned();
             let out = self.call(move |app| app.vista_android().ytdlp_once(&["--version".into()], &archive)).await?;
@@ -228,10 +222,7 @@ impl YtDlp {
     pub(super) async fn resolve_with_fallback(&self, args: &[&str]) -> Result<Resolved, String> {
         let official = self.official.current();
         let version = official.as_ref().map(|(v, _)| v.clone());
-        let fork = async {
-            let info = self.run_fork(args).await?;
-            super::parse_resolved(&info)
-        };
+        let fork = self.run_fork(args);
         let retry = official.map(|(_, path)| {
             move || async move {
                 let info = self.run_official(args, path).await?;
@@ -283,49 +274,55 @@ impl YtDlp {
         super::parse_output(out.exit_code == 0, out.out.as_bytes(), &out.err)
     }
 
-    async fn run_fork(&self, args: &[&str]) -> Result<Value, String> {
+    async fn run_fork(&self, args: &[&str]) -> Result<Resolved, String> {
         let cache = self.cache.to_string_lossy();
-        let plugins = self.plugin_dir.as_deref().map(|d| ["--plugin-dirs", d]);
-        let args: Vec<String> = super::BASE_ARGS
-            .iter()
-            .copied()
-            .chain(["--cache-dir", &cache])
-            .chain(plugins.into_iter().flatten())
-            // Vista never reads YouTube's DASH list or translated captions;
-            // skipping them saves requests. HLS stays: live streams play it.
-            .chain(["--extractor-args", "youtube:skip=dash,translated_subs"])
-            .chain(args.iter().copied())
-            .map(str::to_string)
-            .collect();
-        let run = |args: Vec<String>| {
+        // For 001 players yt-dlp's embed ES6 script is smaller to prepare.
+        // Keep its other defaults, including exceptions for specific players.
+        const NORMAL: &str = "youtube:skip=dash,translated_subs";
+        const COMPACT: &str = "youtube:skip=dash,translated_subs;player_js_variant=default,001>embed_es6_tcl";
+        let run = async |options: &str| {
+            let plugins = self.plugin_dir.as_deref().map(|d| ["--plugin-dirs", d]);
+            let args: Vec<String> = super::BASE_ARGS
+                .iter()
+                .copied()
+                .chain(["--cache-dir", &cache])
+                .chain(plugins.into_iter().flatten())
+                .chain(["--extractor-args", options])
+                .chain(args.iter().copied())
+                .map(str::to_string)
+                .collect();
             let worker = self.worker.clone();
-            self.call(move |app| app.vista_android().ytdlp(&args, worker.as_deref()))
+            let users = self.cache_users.clone();
+            let out = self.call(move |app| {
+                // Hold this inside the blocking call even if the async caller goes away.
+                let _reader = users.read().unwrap();
+                app.vista_android().ytdlp(&args, worker.as_deref())
+            }).await?;
+            let info = super::parse_output(out.exit_code == 0, out.out.as_bytes(), &out.err)?;
+            super::parse_resolved(&info)
         };
-        let mut out = run(args.clone()).await?;
-        // A prepared player that went bad would fail every video: drop it once
-        // and try again without. Don't wipe on every broken video in a row.
-        if out.exit_code != 0
-            && solving_failed(&out.err)
-            && self.should_wipe_player_cache()
-            && std::fs::remove_dir_all(self.player_cache()).is_ok()
-        {
-            out = run(args).await?;
+        // Reuse the existing repair attempt for the default variant. A
+        // missing cache or concurrent reader mustn't prevent this retry.
+        let cooling_down = self.last_cache_wipe.lock().unwrap().is_some_and(|t| t.elapsed() < CACHE_WIPE_COOLDOWN);
+        if cooling_down {
+            return run(NORMAL).await;
         }
-        super::parse_output(out.exit_code == 0, out.out.as_bytes(), &out.err)
+        match run(COMPACT).await {
+            Err(e) if super::retry_default_player(&e) => {
+                self.try_wipe_player_cache();
+                run(NORMAL).await
+            }
+            result => result,
+        }
     }
 
-    fn should_wipe_player_cache(&self) -> bool {
+    fn try_wipe_player_cache(&self) {
+        let Ok(_writer) = self.cache_users.try_write() else { return };
         let mut last = self.last_cache_wipe.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < CACHE_WIPE_COOLDOWN) {
-            return false;
+            return;
         }
+        let _ = std::fs::remove_dir_all(self.player_cache());
         *last = Some(Instant::now());
-        true
     }
-}
-
-/// Whether yt-dlp failed at YouTube's challenges, which a bad prepared player causes.
-fn solving_failed(err: &str) -> bool {
-    let err = err.to_lowercase();
-    ["challenge", "signature", "requested format", "quickjs"].iter().any(|w| err.contains(w))
 }

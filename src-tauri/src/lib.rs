@@ -75,7 +75,7 @@ pub struct AppState {
     /// Incremented on every play or stop; a slower, earlier request must not replace it.
     pub play_seq: AtomicU64,
     /// Caps background yt-dlp runs that prepare videos before they're tapped.
-    pub prefetch_slots: tokio::sync::Semaphore,
+    pub prefetch: Mutex<media::Prefetch>,
     pub downloads: downloads::Downloads,
 }
 
@@ -122,7 +122,7 @@ pub fn run() {
                 feed_lock: tokio::sync::Mutex::new(()),
                 recs_lock: tokio::sync::Mutex::new(()),
                 play_seq: AtomicU64::new(0),
-                prefetch_slots: tokio::sync::Semaphore::new(1),
+                prefetch: Mutex::default(),
                 downloads: downloads::Downloads::new(data_dir.join("downloads"), pending),
             });
 

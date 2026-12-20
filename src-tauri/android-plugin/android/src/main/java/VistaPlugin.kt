@@ -82,8 +82,10 @@ class DownloadArgs {
 
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")])
 class VistaPlugin(private val activity: Activity) : Plugin(activity) {
-    // yt-dlp runs take seconds; commands arrive on the main thread.
-    private val worker = Executors.newFixedThreadPool(4)
+    private companion object {
+        // A fixed pool keeps its threads forever. Share it across activity recreations.
+        val worker = Executors.newFixedThreadPool(4)
+    }
 
     @Volatile
     private var initialized = false

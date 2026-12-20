@@ -87,6 +87,27 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+/// Keep one worker and only the most recent batch of suggestions.
+#[derive(Default)]
+pub struct Prefetch {
+    pending: Option<std::collections::VecDeque<String>>,
+}
+
+impl Prefetch {
+    /// True when the caller must start the worker.
+    pub fn submit(&mut self, ids: std::collections::VecDeque<String>) -> bool {
+        !ids.is_empty() && self.pending.replace(ids).is_none()
+    }
+
+    pub fn take_next(&mut self) -> Option<String> {
+        let next = self.pending.as_mut()?.pop_front();
+        if next.is_none() {
+            self.pending = None;
+        }
+        next
+    }
+}
+
 /// Share one lookup across prefetch, playback and downloads. Keep URLs in memory only.
 #[derive(Default)]
 pub struct StreamCache {
@@ -95,12 +116,27 @@ pub struct StreamCache {
 
 impl StreamCache {
     fn lookup(&self, key: String) -> Arc<OnceCell<Cached>> {
+        self.lookup_for_play(key, false).0
+    }
+
+    fn lookup_for_play(&self, key: String, fresh: bool) -> (Arc<OnceCell<Cached>>, bool) {
         let mut map = self.map.lock().unwrap();
         let now = now_secs();
         map.retain(|_, entry| entry.reusable(now));
+        // Replace a rejected URL and reserve the retry in one lock. A
+        // concurrent download must join the retry instead of caching the bad URL.
+        let mut try_official = false;
+        if fresh {
+            if let Some(entry) = map.remove(&key) {
+                try_official = entry.cell.get().is_some_and(|c| {
+                    !c.stream.from_official && now.saturating_sub(c.fetched_at) < 300
+                        && c.stream.resolved_at.elapsed() < Duration::from_secs(300)
+                });
+            }
+        }
         if let Some(entry) = map.get_mut(&key) {
             entry.used = Instant::now();
-            return entry.cell.clone();
+            return (entry.cell.clone(), false);
         }
         // Never evict an in-flight lookup, even during a burst of requests.
         while map.len() >= MAX_STREAMS {
@@ -110,34 +146,28 @@ impl StreamCache {
         }
         let cell = Arc::new(OnceCell::new());
         map.insert(key, Entry { used: Instant::now(), cell: cell.clone() });
-        cell
+        (cell, try_official)
     }
 
     pub async fn get(&self, ytdlp: &YtDlp, id: &str) -> Result<Arc<Resolved>, String> {
-        let cell = self.lookup(id.to_string());
-        let cached = cell.get_or_try_init(|| async { ytdlp.resolve(id).await.map(Cached::new) }).await?;
-        Ok(cached.stream.clone())
+        self.resolve(ytdlp, id, false).await
     }
 
-    /// True if `id` currently holds a recently resolved (< 5 min) stream from
-    /// the bundled fork, meaning a CDN 403 likely reflects a broken fork signature.
-    pub fn was_fresh_fork(&self, id: &str) -> bool {
-        self.map.lock().unwrap().get(id).and_then(|e| e.cell.get()).is_some_and(|c| {
-            !c.stream.from_official && c.stream.resolved_at.elapsed() < Duration::from_secs(5 * 60)
-        })
-    }
-
-    /// Resolves `id` via the official fallback copy once (if installed) and
-    /// stores the result in the cache. Returns `Ok(None)` when no official copy exists.
-    pub async fn get_official(&self, ytdlp: &YtDlp, id: &str) -> Result<Option<Arc<Resolved>>, String> {
-        let Some(resolved) = ytdlp.resolve_official(id).await? else {
-            return Ok(None);
+    pub async fn resolve(&self, ytdlp: &YtDlp, id: &str, fresh: bool) -> Result<Arc<Resolved>, String> {
+        let (cell, try_official) = if fresh {
+            self.lookup_for_play(id.to_string(), true)
+        } else {
+            (self.lookup(id.to_string()), false)
         };
-        let cached = Cached::new(resolved);
-        let stream = cached.stream.clone();
-        let cell = self.lookup(id.to_string());
-        let _ = cell.set(cached);
-        Ok(Some(stream))
+        let cached = cell.get_or_try_init(|| async {
+            if try_official {
+                if let Ok(Some(stream)) = ytdlp.resolve_official(id).await {
+                    return Ok(Cached::new(stream));
+                }
+            }
+            ytdlp.resolve(id).await.map(Cached::new)
+        }).await?;
+        Ok(cached.stream.clone())
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -497,6 +527,35 @@ mod stream_tests {
         assert!(Arc::ptr_eq(&ready, &cache.lookup(key.clone())));
         cache.invalidate("video");
         assert!(!cache.contains("video"));
+    }
+
+    #[test]
+    fn prefetch_finishes_a_batch_but_replaces_stale_suggestions() {
+        let mut queue = Prefetch::default();
+        assert!(queue.submit(["a".into(), "b".into()].into()));
+        assert_eq!(queue.take_next().as_deref(), Some("a"));
+        assert!(!queue.submit(["c".into(), "d".into()].into()));
+        assert_eq!(queue.take_next().as_deref(), Some("c"));
+        assert_eq!(queue.take_next().as_deref(), Some("d"));
+        assert!(!queue.submit(["e".into()].into()));
+        assert_eq!(queue.take_next().as_deref(), Some("e"));
+        assert_eq!(queue.take_next(), None);
+        assert!(queue.submit(["f".into()].into()));
+    }
+
+    #[test]
+    fn retry_replaces_the_fork_and_accounts_for_sleep() {
+        for (age, official, retry) in [(0, false, true), (301, false, false), (0, true, false)] {
+            let cache = StreamCache::default();
+            let first = cache.lookup("a".into());
+            let mut s = stream("https://cdn/video");
+            s.from_official = official;
+            assert!(first.set(Cached::fetched_at(s, now_secs() - age)).is_ok());
+            let (pending, try_official) = cache.lookup_for_play("a".into(), true);
+            assert_eq!(try_official, retry);
+            assert!(!Arc::ptr_eq(&first, &pending));
+            assert!(Arc::ptr_eq(&pending, &cache.lookup("a".into())));
+        }
     }
 
     #[test]

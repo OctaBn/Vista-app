@@ -269,7 +269,7 @@ async fn download_streams(app: &AppHandle, item: &db::Download) -> Result<(), St
         if !path.exists() {
             let part = path.with_extension(format!("{}.part", format.ext));
             let mut last_emit = Instant::now() - Duration::from_secs(1);
-            fetch_to_file(&state, id, &format.url, &resolved.headers, &part, format.size, |n| {
+            fetch_to_file(&state, id, &format.url, &resolved.headers, &part, |n| {
                 if last_emit.elapsed() >= Duration::from_millis(500) {
                     last_emit = Instant::now();
                     let _ = app.emit("download-progress", Progress { id: id.clone(), done: done_before + n, total });
@@ -292,6 +292,10 @@ async fn download_streams(app: &AppHandle, item: &db::Download) -> Result<(), St
     db::download_done(&conn, id, &files, done_before).map_err(|e| e.to_string())
 }
 
+fn range_complete(pos: u64, content_range: &str) -> bool {
+    pos > 0 && content_range.strip_prefix("bytes */").and_then(|s| s.parse().ok()) == Some(pos)
+}
+
 /// Appends `url` to `path` in [`CHUNK`]-sized requests, starting from what's
 /// already in the file.
 async fn fetch_to_file(
@@ -300,7 +304,6 @@ async fn fetch_to_file(
     url: &str,
     headers: &[(String, String)],
     path: &Path,
-    size: Option<u64>,
     mut progress: impl FnMut(u64),
 ) -> Result<(), String> {
     let mut file = tokio::fs::OpenOptions::new()
@@ -310,7 +313,8 @@ async fn fetch_to_file(
         .await
         .map_err(|e| e.to_string())?;
     let mut pos = file.metadata().await.map_err(|e| e.to_string())?.len();
-    let mut total = size;
+    // yt-dlp's size can be an estimate. Only the server knows the actual end.
+    let mut total: Option<u64> = None;
     let mut attempt = 0;
     while total.is_none_or(|t| pos < t) {
         if state.downloads.cancelled(id) {
@@ -323,7 +327,13 @@ async fn fetch_to_file(
         }
         let resp = req.header(reqwest::header::RANGE, format!("bytes={pos}-{end}")).send().await;
         let resp = match resp {
-            Ok(r) if r.status() == 416 => break,
+            Ok(r) if r.status() == 416 => {
+                let range = r.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
+                if range_complete(pos, range) {
+                    break;
+                }
+                return Err("YouTube refused the requested download range.".into());
+            }
             Ok(r) if r.status() == reqwest::StatusCode::OK && pos > 0 => {
                 // Server ignored Range and sent byte 0; never append onto a partial file.
                 attempt += 1;
@@ -347,6 +357,7 @@ async fn fetch_to_file(
                 continue;
             }
         };
+        let whole_file = resp.status() == reqwest::StatusCode::OK;
         if total.is_none() {
             total = resp
                 .headers()
@@ -366,17 +377,31 @@ async fn fetch_to_file(
                 continue;
             }
         };
-        if bytes.is_empty() {
-            break;
+        if bytes.is_empty() || total.is_some_and(|t| pos + bytes.len() as u64 > t) {
+            return Err("YouTube returned an unexpected download length.".into());
         }
         file.write_all(&bytes).await.map_err(|e| e.to_string())?;
         pos += bytes.len() as u64;
         attempt = 0;
         progress(pos);
         // Without a known size, a short answer means the end.
-        if total.is_none() && (bytes.len() as u64) < CHUNK {
+        if whole_file || (total.is_none() && (bytes.len() as u64) < CHUNK) {
             break;
         }
     }
     file.flush().await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_confirmed_end_can_finish_a_resumed_download_on_416() {
+        assert!(range_complete(100, "bytes */100"));
+        assert!(!range_complete(50, "bytes */100"));
+        assert!(!range_complete(150, "bytes */100"));
+        assert!(!range_complete(0, "bytes */0"));
+        assert!(!range_complete(100, ""));
+    }
 }

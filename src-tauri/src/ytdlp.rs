@@ -115,6 +115,8 @@ fn friendly_error(line: &str) -> String {
     let lower = line.to_lowercase();
     let plain = if lower.contains("sign in to confirm your age") || lower.contains("age-restricted") {
         "This video is age-restricted, and Vista doesn't sign in to YouTube."
+    } else if lower.contains("confirm you're not a bot") || lower.contains("confirm you’re not a bot") {
+        "YouTube requires verification. Try again later."
     } else if lower.contains("private video") {
         "This video is private."
     } else if lower.contains("members-only") || lower.contains("join this channel") {
@@ -140,7 +142,7 @@ fn parse_format(f: &Value) -> Option<Format> {
     }
     Some(Format {
         id: f["format_id"].as_str()?.to_string(),
-        url: f["url"].as_str()?.to_string(),
+        url: f["url"].as_str().filter(|url| !url.trim().is_empty())?.to_string(),
         height: f["height"].as_u64().map(|h| h as u32),
         vcodec: codec("vcodec"),
         acodec: codec("acodec"),
@@ -148,7 +150,7 @@ fn parse_format(f: &Value) -> Option<Format> {
         tbr: f["tbr"].as_f64().unwrap_or(0.0),
         size: f["filesize"].as_u64().or(f["filesize_approx"].as_u64()),
         protocol,
-        manifest_url: f["manifest_url"].as_str().map(str::to_string),
+        manifest_url: f["manifest_url"].as_str().filter(|url| !url.trim().is_empty()).map(str::to_string),
         language_preference: f["language_preference"].as_i64().unwrap_or(-1),
     })
 }
@@ -162,9 +164,6 @@ pub(super) fn parse_resolved(info: &Value) -> Result<Resolved, String> {
         .collect();
     if formats.is_empty() {
         return Err("yt-dlp found no streams for this video".into());
-    }
-    if !formats.iter().any(|f| f.has_video() || f.has_audio() || f.protocol.starts_with("m3u8")) {
-        return Err("yt-dlp found no stream Vista can play for this video.".into());
     }
     // Every format carries the same headers; the top-level copy is the chosen one's.
     let headers_of = |v: &Value| -> Vec<(String, String)> {
@@ -192,7 +191,7 @@ pub(super) fn parse_resolved(info: &Value) -> Result<Resolved, String> {
             })
         })
         .collect();
-    Ok(Resolved {
+    let resolved = Resolved {
         formats,
         headers,
         duration: info["duration"].as_f64(),
@@ -200,7 +199,21 @@ pub(super) fn parse_resolved(info: &Value) -> Result<Resolved, String> {
         live: info["is_live"].as_bool().unwrap_or(false),
         resolved_at: Instant::now(),
         from_official: false,
-    })
+    };
+    let choice = crate::player::choose(&resolved, 1080);
+    if choice.hls.is_none() && choice.muxed.is_none() && (choice.video.is_none() || choice.audio.is_none()) {
+        return Err("yt-dlp found no stream Vista can play for this video.".into());
+    }
+    Ok(resolved)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn retry_default_player(error: &str) -> bool {
+    let error = error.to_lowercase();
+    official::retryable(&error) && [
+        "challenge", "signature", "nsig", "requested format", "no video formats",
+        "found no stream", "only images are available",
+    ].iter().any(|needle| error.contains(needle))
 }
 
 impl YtDlp {
@@ -244,10 +257,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn default_player_retry_is_limited_to_stream_failures() {
+        assert!(retry_default_player("ERROR: Signature extraction failed"));
+        assert!(retry_default_player("yt-dlp found no stream Vista can play for this video."));
+        assert!(!retry_default_player("Sign in to confirm your age: signature"));
+        assert!(!retry_default_player("signature request timed out"));
+        assert!(!retry_default_player("HTTP Error 429: Too many requests"));
+    }
+
+    #[test]
     fn reads_output() {
         assert_eq!(parse_output(true, br#"{"a":1}"#, "").unwrap()["a"], 1);
         let err = "WARNING: slow\nERROR: [youtube] abc: Private video. Sign in if you've been granted access\n";
         assert_eq!(parse_output(false, b"", err).unwrap_err(), "This video is private.");
+        let bot = "ERROR: [youtube] abc: Sign in to confirm you’re not a bot. Use --cookies-from-browser";
+        let bot_err = parse_output(false, b"", bot).unwrap_err();
+        assert_eq!(bot_err, "YouTube requires verification. Try again later.");
+        assert!(!official::retryable(&bot_err));
         assert_eq!(parse_output(false, b"", "  boom \n").unwrap_err(), "boom");
         assert!(parse_output(true, b"not json", "").is_err());
     }
@@ -264,6 +290,18 @@ mod tests {
         assert!(r.live && r.duration.is_none() && r.chapters.is_empty());
         assert_eq!(r.headers, vec![("User-Agent".into(), "UA".into())]);
         assert_eq!(crate::player::choose(&r, 720).hls, Some("master"));
+    }
+
+    #[test]
+    fn unusable_formats_trigger_fallback() {
+        for format in [
+            json!({"format_id":"140", "url":"audio", "acodec":"mp4a"}),
+            json!({"format_id":"18", "url":" ", "vcodec":"avc1", "acodec":"mp4a"}),
+            json!({"format_id":"sb", "url":"image", "ext":"mhtml"}),
+        ] {
+            let err = parse_resolved(&json!({"formats":[format]})).err().unwrap();
+            assert!(official::retryable(&err));
+        }
     }
 
     #[test]

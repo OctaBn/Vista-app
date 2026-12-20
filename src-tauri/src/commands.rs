@@ -145,23 +145,12 @@ pub async fn play(
         return Err("bad video id".into());
     }
     let seq = state.play_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let try_official = fresh && state.streams.was_fresh_fork(&video.id);
-    if fresh {
-        state.streams.invalidate(&video.id);
-    }
     // A downloaded video plays from its files, without asking yt-dlp.
     let saved = db::download(&state.db.lock().unwrap(), &video.id).map_err(err)?;
     if let Some(files) = saved.as_ref().and_then(|d| state.downloads.files(d)) {
         return play_saved(&app, &state, video, files, start, &skip, seq).await;
     }
-    let resolve = async {
-        if try_official {
-            if let Some(r) = state.streams.get_official(&state.ytdlp, &video.id).await? {
-                return Ok(r);
-            }
-        }
-        state.streams.get(&state.ytdlp, &video.id).await
-    };
+    let resolve = state.streams.resolve(&state.ytdlp, &video.id, fresh);
     let (resolved, segments) = tokio::join!(resolve, extras::segments(&state.http, &video.id, &skip));
     let resolved = resolved?;
     let segments = segments.unwrap_or_default();
@@ -262,20 +251,20 @@ async fn play_saved(
 /// sooner. One at a time, in the background; already found ones are skipped.
 #[tauri::command]
 pub fn prefetch(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) {
-    for id in ids.into_iter().filter(|id| media::valid_video_id(id)).take(3) {
-        if state.streams.contains(&id) {
-            continue;
-        }
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let state = app.state::<AppState>();
-            let Ok(_slot) = state.prefetch_slots.try_acquire() else { return };
+    let ids = ids.into_iter().filter(|id| media::valid_video_id(id) && !state.streams.contains(id)).take(3).collect();
+    if !state.prefetch.lock().unwrap().submit(ids) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        loop {
+            let Some(id) = state.prefetch.lock().unwrap().take_next() else { break };
             if state.streams.contains(&id) || db::download(&state.db.lock().unwrap(), &id).ok().flatten().is_some_and(|d| d.done) {
-                return;
+                continue;
             }
             let _ = state.streams.get(&state.ytdlp, &id).await;
-        });
-    }
+        }
+    });
 }
 
 #[cfg(target_os = "android")]
