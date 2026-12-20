@@ -115,6 +115,8 @@ impl YtDlp {
                     version,
                     path: Some(path.to_string_lossy().into_owned()),
                     js_runtime: js_runtime(),
+                    fallback: None,
+                    last_used: None,
                 }
             }
             None => Status {
@@ -123,6 +125,8 @@ impl YtDlp {
                 version: None,
                 path: None,
                 js_runtime: js_runtime(),
+                fallback: None,
+                last_used: None,
             },
         }
     }

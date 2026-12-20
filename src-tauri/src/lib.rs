@@ -132,6 +132,14 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     let _ = handle.state::<AppState>().ytdlp.status().await;
                 });
+                // Keep the official yt-dlp current as the fallback, once the
+                // first video has had the connection to itself.
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let state = handle.state::<AppState>();
+                    state.ytdlp.keep_official_current(&state.http).await;
+                });
             }
             // Only desktop downloads yt-dlp independently of the app.
             #[cfg(desktop)]

@@ -196,6 +196,10 @@ export interface YtdlpStatus {
   installed: boolean;
   managed: boolean;
   version: string | null;
+  /** The official yt-dlp kept for videos the bundled copy can't read (phones). */
+  fallback: string | null;
+  /** Which copy answered the last video that worked (phones). */
+  lastUsed: string | null;
 }
 
 export type PlayerCommand = "play" | "pause" | "seek" | "rate" | "show" | "hide" | "stop" | "background" | "pip" | "fullscreen" | "sleep" | "drag" | "dragEnd";

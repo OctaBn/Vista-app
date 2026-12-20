@@ -15,6 +15,7 @@ import {
   type Video,
   type WatchPage,
   type Watched,
+  type YtdlpStatus,
 } from "./api";
 import { applyIcons, icon, type IconName } from "./icons";
 import { autoplayVideo, NextVideoPrefetch } from "./nextVideo";
@@ -1719,7 +1720,7 @@ function renderLibrary(): HTMLElement {
     page.querySelector("#lib-downloads")!.textContent = d.length ? `${videos(done.length)} · ${fmtSize(done.reduce((n, x) => n + x.size, 0))}` : "Nothing yet";
   });
   void Promise.all([getVersion(), api.ytdlpStatus()]).then(([version, s]) => {
-    page.querySelector("#about")!.textContent = `Vista ${version} · yt-dlp ${s.version ?? "not installed"}`;
+    page.querySelector("#about")!.textContent = aboutLine(version, s);
   });
   return page;
 }
@@ -1995,9 +1996,17 @@ function renderSettings(): HTMLElement {
   const about = el(`<p class="about"></p>`);
   page.append(about);
   void Promise.all([getVersion(), api.ytdlpStatus()]).then(([version, s]) => {
-    about.textContent = `Vista ${version} · yt-dlp ${s.version ?? "not installed"}`;
+    about.textContent = aboutLine(version, s);
   });
   return page;
+}
+
+/** The app and yt-dlp versions; on phones also the official backup and which copy answered last. */
+function aboutLine(version: string, s: YtdlpStatus): string {
+  const parts = [`Vista ${version}`, `yt-dlp ${s.version ?? "not installed"}`];
+  if (isAndroid) parts.push(`backup ${s.fallback ?? "not downloaded yet"}`);
+  if (s.lastUsed) parts.push(`last video: ${s.lastUsed}`);
+  return parts.join(" · ");
 }
 
 // ---- app updates --------------------------------------------------------------

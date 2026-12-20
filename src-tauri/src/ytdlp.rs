@@ -9,6 +9,9 @@ use serde_json::Value;
 
 #[cfg(target_os = "android")]
 mod android;
+// Android only; other builds compile it for the tests.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub mod official;
 #[cfg(desktop)]
 mod desktop;
 
@@ -33,6 +36,10 @@ pub struct Status {
     pub path: Option<String>,
     /// The JavaScript runtime yt-dlp will use for YouTube, if any.
     pub js_runtime: Option<&'static str>,
+    /// The official yt-dlp kept for videos the bundled copy can't read (Android).
+    pub fallback: Option<String>,
+    /// Which copy answered the last lookup that worked (Android).
+    pub last_used: Option<String>,
 }
 
 /// One stream yt-dlp found for a video: video only, audio only, or both.

@@ -38,6 +38,8 @@ class YtdlpArgs {
     lateinit var args: Array<String>
     /** Vista's worker script (YtdlpWorker), when it should be used. */
     var worker: String? = null
+    /** Another yt-dlp zip to run once instead (the official copy). */
+    var archive: String? = null
 }
 
 /** A downloaded update to install. */
@@ -190,6 +192,7 @@ class VistaPlugin(private val activity: Activity) : Plugin(activity) {
         val args = parsed.args.toMutableList()
         background(invoke) {
             ensureInit()
+            parsed.archive?.let { return@background YtdlpWorker.runOnce(activity.applicationContext, it, args) }
             // The worker keeps Python and yt-dlp loaded; if it can't run, the library's way below does.
             parsed.worker?.let { YtdlpWorker.run(activity.applicationContext, it, args) }?.let { return@background it }
             // No URLs here: the arguments already end with the one to read.

@@ -33,6 +33,8 @@ struct Args<'a> {
     args: &'a [String],
     /// The worker script (`YtdlpWorker.kt`), when it should be used.
     worker: Option<&'a str>,
+    /// Another yt-dlp zip to run once instead (the official copy).
+    archive: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -107,7 +109,14 @@ struct Command<'a> {
 /// seconds, so run them off the async runtime.
 impl<R: Runtime> VistaAndroid<R> {
     pub fn ytdlp(&self, args: &[String], worker: Option<&str>) -> Result<Output, String> {
-        self.0.run_mobile_plugin("ytdlp", Args { args, worker }).map_err(|e| e.to_string())
+        self.0.run_mobile_plugin("ytdlp", Args { args, worker, archive: None }).map_err(|e| e.to_string())
+    }
+
+    /// Runs the yt-dlp zip at `archive` once, in a Python of its own.
+    pub fn ytdlp_once(&self, args: &[String], archive: &str) -> Result<Output, String> {
+        self.0
+            .run_mobile_plugin("ytdlp", Args { args, worker: None, archive: Some(archive) })
+            .map_err(|e| e.to_string())
     }
 
     /// Starts a video; `args` is the app's `player::LoadArgs`.
