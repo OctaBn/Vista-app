@@ -56,8 +56,8 @@ impl Cached {
         let expiry = stream.formats.iter()
             .flat_map(|f| std::iter::once(f.url.as_str()).chain(f.manifest_url.as_deref()))
             .filter_map(url_expiry)
-            .min()
-            .filter(|&t| t > now);
+            .filter(|&t| t > now)
+            .min();
         Self { stream: Arc::new(stream), expiry }
     }
 
@@ -158,6 +158,14 @@ mod stream_tests {
         assert!(Cached::fetched_at(link(now), now).fresh(now));
         assert!(Cached::fetched_at(link(300), now).fresh(now));
         assert!(Cached::new(link(300)).fresh(now_secs()));
+        // A past expiry on one URL must not hide another's that is about to pass.
+        for (file, manifest) in [(now - 1, now + 30), (now + 30, now - 1)] {
+            let mut mixed = link(file);
+            mixed.formats[0].manifest_url = Some(format!("https://cdn/expire/{manifest}/index"));
+            let cached = Cached::fetched_at(mixed, now);
+            assert_eq!(cached.expiry, Some(now + 30));
+            assert!(!cached.fresh(now));
+        }
         assert_eq!(url_expiry("https://cdn/expire/456/index?foo=1"), Some(456));
         assert_eq!(url_expiry("https://cdn/file?expire=unknown"), None);
         let mut live = stream("https://cdn/video?expire=500");
