@@ -117,7 +117,10 @@ fn friendly_error(line: &str) -> String {
     let lower = line.to_lowercase();
     let plain = if lower.contains("sign in to confirm your age") || lower.contains("age-restricted") {
         "This video is age-restricted, and Vista doesn't sign in to YouTube."
-    } else if lower.contains("confirm you're not a bot") || lower.contains("confirm you’re not a bot") {
+    } else if lower.contains("confirm you're not a bot") || lower.contains("confirm you’re not a bot")
+        // These can start with "Video unavailable", which it isn't.
+        || lower.contains("rate-limited") || lower.contains("captcha challenge")
+    {
         "YouTube requires verification. Try again later."
     } else if lower.contains("private video") {
         "This video is private."
@@ -295,6 +298,8 @@ mod tests {
         let bot_err = parse_output(false, b"", bot).unwrap_err();
         assert_eq!(bot_err, "YouTube requires verification. Try again later.");
         assert!(!official::retryable(&bot_err));
+        let limited = "ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour.";
+        assert_eq!(parse_output(false, b"", limited).unwrap_err(), bot_err);
         assert_eq!(parse_output(false, b"", "  boom \n").unwrap_err(), "boom");
         assert!(parse_output(true, b"not json", "").is_err());
     }

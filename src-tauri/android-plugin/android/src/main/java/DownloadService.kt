@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -17,14 +18,22 @@ import androidx.core.content.ContextCompat
 
 /**
  * Keeps Vista running while downloads.rs works through its queue, so a
- * download carries on with the screen off, in the background or with Vista
- * swiped away from recent apps. Android only allows that for an app showing
+ * download carries on with the screen off or in the background. Swiped away
+ * from recent apps, Vista closes, and it carries on when it's opened again
+ * (stopWithTask in the manifest). Android only allows this for an app showing
  * a notification: it says what's downloading, how far along, and has a
  * Cancel button. Rust sends `update` as things change (and every second
  * while downloading); Cancel is passed back as the answer to the next one.
  */
 class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        // Android brings a killed app's service back, but nothing downloads
+        // until Vista is opened again.
+        if (!starting) finish()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         synchronized(Companion) {
@@ -69,6 +78,7 @@ class DownloadService : Service() {
     override fun onDestroy() {
         synchronized(Companion) {
             if (instance === this) instance = null
+            sleep()
         }
         super.onDestroy()
     }
@@ -96,6 +106,9 @@ class DownloadService : Service() {
 
         private var cancelAsked = false
 
+        /** Keeps the processor on with the screen off. */
+        private var wakeLock: PowerManager.WakeLock? = null
+
         /** What's downloading; null once it's done. */
         private var current: DownloadArgs? = null
 
@@ -111,12 +124,15 @@ class DownloadService : Service() {
                 current = null
                 cancelAsked = false
                 refused = false
+                sleep()
                 // A service still starting stops itself once it's up (onStartCommand).
                 instance?.finish()
                 if (before != null && (args.finished > 0 || args.failed > 0)) post(app, DONE_ID, done(app, args))
                 return false
             }
             current = args
+            // While paused there's nothing to stay awake for.
+            if (args.paused) sleep() else stayAwake(app)
             val service = instance
             if (service != null) {
                 if (before == null || !same(before, args)) post(app, PROGRESS_ID, progress(app, args))
@@ -134,8 +150,27 @@ class DownloadService : Service() {
             return cancel
         }
 
+        /** Vista is on screen again, when Android lets the service start: try again if it was refused. */
+        @Synchronized
+        fun allowAgain() {
+            refused = false
+        }
+
+        /** Runs out by itself if the updates stop coming. */
+        private fun stayAwake(context: Context) {
+            val lock = wakeLock ?: context.getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vista:downloads")
+                .apply { setReferenceCounted(false) }
+                .also { wakeLock = it }
+            lock.acquire(60_000)
+        }
+
+        private fun sleep() {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
+
         private fun same(a: DownloadArgs, b: DownloadArgs) =
-            a.title == b.title && a.percent == b.percent && a.waiting == b.waiting
+            a.title == b.title && a.percent == b.percent && a.waiting == b.waiting && a.paused == b.paused
 
         private fun post(context: Context, id: Int, notification: Notification) {
             try {
@@ -168,15 +203,19 @@ class DownloadService : Service() {
                 Intent(context, DownloadService::class.java).setAction(ACTION_CANCEL),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            val parts = listOfNotNull(
-                if (args.percent >= 0) "${args.percent}%" else "Starting…",
-                if (args.waiting > 0) "${args.waiting} more waiting" else null,
-            )
+            val text = if (args.paused) {
+                if (args.waiting == 1) "1 download carries on by itself" else "${args.waiting} downloads carry on by themselves"
+            } else {
+                listOfNotNull(
+                    if (args.percent >= 0) "${args.percent}%" else "Starting…",
+                    if (args.waiting > 0) "${args.waiting} more waiting" else null,
+                ).joinToString(" · ")
+            }
             return NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_vista)
                 .setContentTitle(args.title ?: "Downloading")
-                .setContentText(parts.joinToString(" · "))
-                .setProgress(100, args.percent.coerceIn(0, 100), args.percent < 0)
+                .setContentText(text)
+                .setProgress(if (args.paused) 0 else 100, args.percent.coerceIn(0, 100), args.percent < 0 && !args.paused)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)

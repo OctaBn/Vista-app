@@ -6,6 +6,7 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::downloads::Waiting;
 use crate::player::{self, LoadArgs, PlayInfo};
 use crate::youtube::{self, ChannelPage, Page, SearchResults, WatchInfo};
 use crate::{backup, db, extras, feeds, media, recommend, updater, ytdlp, AppState, Channel, CmdResult, Video};
@@ -602,6 +603,8 @@ pub struct DownloadItem {
     thumb: bool,
     /// Finished, but its files are gone.
     missing: bool,
+    /// What it's waiting for, besides its turn.
+    waiting: Option<Waiting>,
 }
 
 #[tauri::command]
@@ -616,6 +619,7 @@ fn download_item(state: &AppState, current: Option<&str>, d: db::Download) -> Do
         active: current == Some(&d.video.id),
         thumb: state.downloads.thumbnail(&d.video.id).exists(),
         missing: d.done && state.downloads.files(&d).is_none(),
+        waiting: state.downloads.waiting().filter(|_| !d.done && d.error.is_none()),
         download: d,
     }
 }
@@ -639,9 +643,10 @@ pub fn video_status(state: State<'_, AppState>, id: String) -> CmdResult<VideoSt
 }
 
 /// Queues `video` for offline watching at `quality` (a height like 720).
+/// With `auto` ("Download Watch later"), only on Wi-Fi.
 /// "downloads-changed" and "download-progress" keep the page informed.
 #[tauri::command]
-pub fn download_add(app: AppHandle, state: State<'_, AppState>, video: Video, quality: u32) -> CmdResult<()> {
+pub fn download_add(app: AppHandle, state: State<'_, AppState>, video: Video, quality: u32, auto: bool) -> CmdResult<()> {
     if !media::valid_video_id(&video.id) {
         return Err("bad video id".into());
     }
@@ -658,8 +663,8 @@ pub fn download_add(app: AppHandle, state: State<'_, AppState>, video: Video, qu
             db::download_remove(&conn, &video.id).map_err(err)?;
         }
     }
-    db::download_add(&conn, &video, quality).map_err(err)?;
-    state.downloads.enqueue(&video.id);
+    db::download_add(&conn, &video, quality, auto).map_err(err)?;
+    state.downloads.enqueue(&video.id, auto);
     let _ = app.emit("downloads-changed", ());
     Ok(())
 }
@@ -746,7 +751,8 @@ pub async fn recommendations(state: State<'_, AppState>, refresh: bool) -> CmdRe
     let _guard = state.recs_lock.lock().await;
     let (seeds, watched, subscribed) = {
         let conn = state.db.lock().unwrap();
-        let history = db::history(&conn, 300).map_err(err)?;
+        // Only the latest are asked about.
+        let history = db::history(&conn, 30).map_err(err)?;
         let searches = db::searches(&conn, 15).map_err(err)?;
         let uploads = db::feed(&conn, false, 40).map_err(err)?;
         let subscribed: std::collections::HashSet<String> =
@@ -754,7 +760,7 @@ pub async fn recommendations(state: State<'_, AppState>, refresh: bool) -> CmdRe
         let watched_videos: Vec<Video> = history.iter().map(|w| w.video.clone()).collect();
         (
             recommend::seeds(&watched_videos, &searches, &uploads),
-            history.into_iter().map(|w| w.video.id).collect::<std::collections::HashSet<_>>(),
+            db::watched_ids(&conn).map_err(err)?,
             subscribed,
         )
     };
@@ -778,10 +784,7 @@ pub async fn recommendations(state: State<'_, AppState>, refresh: bool) -> CmdRe
 pub async fn topic(state: State<'_, AppState>, topic: String) -> CmdResult<Vec<recommend::Rec>> {
     let topic = topic.trim();
     let first = youtube::search(&state.http, topic, None).await?.videos;
-    let watched: std::collections::HashSet<String> = {
-        let conn = state.db.lock().unwrap();
-        db::history(&conn, 300).map_err(err)?.into_iter().map(|w| w.video.id).collect()
-    };
+    let watched = db::watched_ids(&state.db.lock().unwrap()).map_err(err)?;
     let seeds = recommend::topic_seeds(&first, &watched);
     let mut found = recommend::fetch(&state.http, seeds).await;
     found.insert(0, (recommend::Seed::Topic(topic.to_string()), first));

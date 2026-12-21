@@ -100,6 +100,8 @@ class Player {
         this.state.position = pos;
         this.emit({ type: "time", position: pos, duration: this.state.duration });
       });
+      // Seeks from the video's own controls too.
+      el.addEventListener("seeking", () => (this.lastPosition = el.currentTime));
       el.addEventListener("error", () => {
         this.emit({ type: "error", message: el.error?.message || "The video couldn't be played.", position: el.currentTime });
       });

@@ -58,9 +58,12 @@ struct Opened {
     opened: bool,
 }
 
+/// The connection, as Android sees it.
 #[derive(Deserialize)]
-struct Network {
-    unmetered: bool,
+pub struct Network {
+    pub online: bool,
+    /// Wi-Fi, or another that isn't metered.
+    pub unmetered: bool,
 }
 
 #[derive(Serialize)]
@@ -89,6 +92,8 @@ pub struct DownloadStatus {
     /// -1 while it isn't known yet.
     pub percent: i32,
     pub waiting: usize,
+    /// Nothing can download right now.
+    pub paused: bool,
     /// Finished and failed since the downloads began.
     pub finished: u32,
     pub failed: u32,
@@ -145,10 +150,11 @@ impl<R: Runtime> VistaAndroid<R> {
 
     /// Whether the connection is Wi-Fi (or another that isn't metered).
     pub fn unmetered(&self) -> Result<bool, String> {
-        self.0
-            .run_mobile_plugin::<Network>("network", ())
-            .map(|n| n.unmetered)
-            .map_err(|e| e.to_string())
+        self.network().map(|n| n.unmetered)
+    }
+
+    pub fn network(&self) -> Result<Network, String> {
+        self.0.run_mobile_plugin("network", ()).map_err(|e| e.to_string())
     }
 
     /// Opens Android's installer for a downloaded update. False when Android

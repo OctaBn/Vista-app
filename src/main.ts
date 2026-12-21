@@ -20,6 +20,7 @@ import {
 import { applyIcons, icon, type IconName } from "./icons";
 import { autoplayVideo, NextVideoPrefetch } from "./nextVideo";
 import { isAndroid, player } from "./player";
+import { mayRecover, type Recovery } from "./recovery";
 import { save, settings, SKIP_CATEGORIES } from "./settings";
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -337,7 +338,7 @@ async function downloadLater() {
   const [later, downloads] = await Promise.all([api.later().catch(() => [] as Video[]), api.downloads().catch(() => [] as DownloadItem[])]);
   const have = new Set(downloads.map((d) => d.video.id));
   const missing = later.filter((v) => !have.has(v.id));
-  for (const v of missing) await api.downloadAdd(v, settings.downloadQuality).catch(() => {});
+  for (const v of missing) await api.downloadAdd(v, settings.downloadQuality, true).catch(() => {});
   if (missing.length) toast(`Downloading ${missing.length} Watch later video${missing.length > 1 ? "s" : ""}`);
 }
 
@@ -1736,6 +1737,8 @@ function renderLibrary(): HTMLElement {
   return page;
 }
 
+const WAITING_FOR = { turn: "Waiting", connection: "Waiting for a connection", wifi: "Waiting for Wi-Fi", youtube: "Waiting for YouTube" };
+
 function renderDownloads(): HTMLElement {
   const page = el(`<div class="page"><div class="box quality-box"></div><h2 class="label"></h2><div class="list compact-list downloads">${spinner()}</div></div>`);
   page.querySelector(".quality-box")!.append(downloadQualityRow());
@@ -1761,6 +1764,7 @@ function renderDownloads(): HTMLElement {
         const card = videoCard(offlineVideo(d), {
           compact: true,
           extra: [
+            ...(d.waiting === "wifi" ? [{ label: "Download now", icon: "download" as IconName, hint: "On mobile data", run: () => void download(d.video) }] : []),
             ...(d.error || d.missing ? [{ label: "Try again", icon: "refresh" as IconName, run: () => void download(d.video) }] : []),
             { label: d.done ? "Remove download" : "Cancel download", icon: "delete", danger: true, run: () => void removeDownload(d.video) },
           ],
@@ -1773,7 +1777,7 @@ function renderDownloads(): HTMLElement {
             ? `Failed: ${d.error}`
             : d.active
               ? "Downloading…"
-              : "Waiting";
+              : WAITING_FOR[d.waiting ?? "turn"];
         card.querySelector(".card-text")!.append(el(`<p class="download-status${d.error ? " failed" : ""}" data-download="${esc(d.video.id)}">${esc(status)}</p>`));
         list.append(card);
       }
@@ -2162,8 +2166,8 @@ interface Current {
   info?: PlayInfo;
   page?: WatchPage;
   saved: boolean;
-  /** Whether the player already retried with fresh streams after an error. */
-  retried: boolean;
+  /** The last time the player got fresh streams after an error. */
+  recovered: Recovery | null;
   /** The end was handled (next in queue, autoplay), so it happens once. */
   ended: boolean;
 }
@@ -2244,6 +2248,33 @@ function setOverlay(html: string | null, retry?: () => void) {
   overlayEl.querySelector("button")?.addEventListener("click", retry!);
 }
 
+/** How long a video that lost the connection waits to carry on by itself. */
+const WAIT_ONLINE = 5 * 60_000;
+/** When the connection last came back. */
+let onlineAt = 0;
+let whenOnline: (() => void) | null = null;
+
+window.addEventListener("online", () => {
+  onlineAt = Date.now();
+  const run = whenOnline;
+  whenOnline = null;
+  run?.();
+});
+
+/** The player stopped: says why, with a Try again button. Without a connection, `retry` runs once it's back. */
+function playerStopped(thumb: string, text: string, retry: () => void) {
+  const offline = !navigator.onLine;
+  if (offline) {
+    const [play, since, sleep] = [playToken, Date.now(), sleepAt];
+    whenOnline = () => {
+      // Nor when the sleep timer ended meanwhile.
+      if (play === playToken && Date.now() - since < WAIT_ONLINE && !(sleep && Date.now() >= sleep)) retry();
+    };
+  }
+  player.setVisible(false);
+  setOverlay(`${thumb}<div class="slot-error"><p>${esc(offline ? "No connection. The video carries on once it's back." : text)}</p><button class="btn">Try again</button></div>`, retry);
+}
+
 async function openVideo(v: Video, startAt?: number) {
   if (current?.video.id === v.id) {
     expandWatch();
@@ -2254,7 +2285,7 @@ async function openVideo(v: Video, startAt?: number) {
   closeComments();
   const myToken = ++token;
   playToken++;
-  current = { video: v, token: myToken, saved: false, retried: false, ended: false };
+  current = { video: v, token: myToken, saved: false, recovered: null, ended: false };
   player.stop();
   expandWatch();
   watchBody.scrollTop = 0;
@@ -2276,6 +2307,7 @@ async function openVideo(v: Video, startAt?: number) {
 async function startPlayback(v: Video, start: number, myToken: number, quality = settings.quality, fresh = false) {
   if (myToken !== token || !current) return;
   const myPlay = ++playToken;
+  const began = Date.now();
   setOverlay(`<img class="slot-thumb" alt="" src="${esc(sharpThumb(v.thumbnail))}" />${spinner("Getting the video…")}`);
   // On first launch, the worker may still be unpacking Python.
   const slow = window.setTimeout(() => {
@@ -2294,10 +2326,10 @@ async function startPlayback(v: Video, start: number, myToken: number, quality =
   } catch (e) {
     const text = message(e);
     if (text === "superseded" || myToken !== token || myPlay !== playToken) return;
-    player.setVisible(false);
-    setOverlay(`<img class="slot-thumb dim" alt="" src="${esc(v.thumbnail)}" /><div class="slot-error"><p>${esc(text)}</p><button class="btn">Try again</button></div>`, () =>
-      void startPlayback(v, start, myToken, quality, true),
-    );
+    const retry = () => void startPlayback(v, start, myToken, quality, true);
+    // The connection came back too late for this try.
+    if (onlineAt > began) return retry();
+    playerStopped(`<img class="slot-thumb dim" alt="" src="${esc(v.thumbnail)}" />`, text, retry);
   } finally {
     clearTimeout(slow);
   }
@@ -2671,16 +2703,19 @@ player.on((e) => {
       const c = current;
       if (e.id && e.id !== c.video.id) break;
       const resumeAt = c.info?.live ? 0 : e.position || player.state.position;
-      // Stream URLs expire; get fresh ones once and carry on from the same spot.
-      if (!c.retried) {
-        c.retried = true;
+      const carryOn = (fresh: boolean) => void startPlayback(c.video, resumeAt, c.token, c.info?.quality ?? settings.quality, fresh);
+      if (!navigator.onLine && !c.info?.offline) {
+        // The streams are fine; asking YouTube for others would only take longer.
+        playerStopped("", "", () => carryOn(false));
+      } else if (mayRecover(c.recovered, resumeAt, !!c.info?.live)) {
+        // Stream URLs expire; get fresh ones and carry on from the same spot.
+        c.recovered = { at: resumeAt, time: Date.now() };
         player.setVisible(false);
-        void startPlayback(c.video, resumeAt, c.token, c.info?.quality ?? settings.quality, true);
+        carryOn(true);
       } else {
-        player.setVisible(false);
-        setOverlay(`<div class="slot-error"><p>The video stopped: ${esc(e.message)}</p><button class="btn">Try again</button></div>`, () => {
-          c.retried = false;
-          void startPlayback(c.video, c.info?.live ? 0 : player.state.position, c.token, c.info?.quality ?? settings.quality, true);
+        playerStopped("", `The video stopped: ${e.message}`, () => {
+          c.recovered = null;
+          carryOn(true);
         });
       }
       break;

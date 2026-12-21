@@ -36,7 +36,7 @@
 
 **Your stuff**
 - Subscriptions without an account, or imported from Google Takeout, with notifications for new videos.
-- Watch later, your own playlists and saved YouTube ones, history with where you stopped, and downloads for watching offline that keep going with Vista closed.
+- Watch later, your own playlists and saved YouTube ones, history with where you stopped, and downloads for watching offline that keep going in the background and carry on after a lost connection.
 - A backup every week in Downloads → Vista backups, and restore any time.
 - Updates itself from this repository's releases.
 

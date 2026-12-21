@@ -148,6 +148,8 @@ export interface DownloadItem {
   thumb: boolean;
   /** Finished, but the files are gone. */
   missing: boolean;
+  /** What it's waiting for, besides its turn. */
+  waiting: "connection" | "wifi" | "youtube" | null;
 }
 
 export interface Feed {
@@ -245,7 +247,8 @@ export const api = {
   downloads: () => invoke<DownloadItem[]>("downloads_list"),
   /** One video's Watch later and download state. */
   videoStatus: (id: string) => invoke<{ later: boolean; download: DownloadItem | null }>("video_status", { id }),
-  downloadAdd: (video: Video, quality: number) => invoke<void>("download_add", { video, quality }),
+  /** With `auto`, only on Wi-Fi. */
+  downloadAdd: (video: Video, quality: number, auto = false) => invoke<void>("download_add", { video, quality, auto }),
   downloadRemove: (id: string) => invoke<void>("download_remove", { id }),
   feed: (refresh: boolean, shorts: boolean) => invoke<Feed>("feed", { refresh, shorts }),
   recommendations: (refresh: boolean) =>

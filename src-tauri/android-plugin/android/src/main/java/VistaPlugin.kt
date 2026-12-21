@@ -16,6 +16,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -75,6 +77,8 @@ class DownloadArgs {
     /** -1 while it isn't known yet. */
     var percent: Int = -1
     var waiting: Int = 0
+    /** Nothing can download right now. */
+    var paused: Boolean = false
     /** Finished and failed since the downloads began. */
     var finished: Int = 0
     var failed: Int = 0
@@ -125,6 +129,9 @@ class VistaPlugin(private val activity: Activity) : Plugin(activity) {
             open(it)
         }
         val owner = activity as? ComponentActivity ?: return
+        owner.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onResume(owner: LifecycleOwner) = DownloadService.allowAgain()
+        })
         owner.onBackPressedDispatcher.addCallback(owner, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (VideoPlayer.fullscreen) return VideoPlayer.setFullscreen(false)
@@ -243,7 +250,7 @@ class VistaPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** Whether the connection is Wi-Fi or another one that isn't metered. */
+    /** Whether there's a connection, and whether it's Wi-Fi or another one that isn't metered. */
     @Command
     fun network(invoke: Invoke) {
         val manager = activity.getSystemService(ConnectivityManager::class.java)
@@ -251,7 +258,10 @@ class VistaPlugin(private val activity: Activity) : Plugin(activity) {
         val unmetered = caps != null &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        invoke.resolve(JSObject().put("unmetered", unmetered))
+        val online = caps != null &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        invoke.resolve(JSObject().put("unmetered", unmetered).put("online", online))
     }
 
     /**

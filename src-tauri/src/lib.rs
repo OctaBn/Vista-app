@@ -104,6 +104,7 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let conn = db::open(&data_dir.join("vista.db"))?;
+            downloads::retry_unlucky(&conn)?;
             let pending = db::pending_downloads(&conn)?;
             let http = reqwest::Client::builder()
                 .user_agent(youtube::BROWSER_UA)

@@ -3,6 +3,7 @@
 //! your own playlists.
 //! Videos are stored as JSON next to the columns they are looked up by.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -52,7 +53,8 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             size INTEGER NOT NULL DEFAULT 0,
             done INTEGER NOT NULL DEFAULT 0,
             error TEXT,
-            added INTEGER NOT NULL
+            added INTEGER NOT NULL,
+            auto INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS saved_playlists (
             playlist_id TEXT PRIMARY KEY,
@@ -86,6 +88,13 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             value TEXT NOT NULL
         );",
     )?;
+    // Vista 0.7.2 and older didn't note which downloads were automatic.
+    if conn.prepare("SELECT auto FROM downloads LIMIT 0").is_err() {
+        conn.execute_batch(
+            "ALTER TABLE downloads ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
+            UPDATE downloads SET auto = 1 WHERE done = 0 AND video_id IN (SELECT video_id FROM later);",
+        )?;
+    }
     Ok(conn)
 }
 
@@ -263,6 +272,13 @@ pub fn history(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<Watched>> 
         .collect())
 }
 
+/// Every video in the history, however long ago.
+pub fn watched_ids(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT video_id FROM history")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    rows.collect()
+}
+
 /// Where each of `ids` was left off, for progress bars on thumbnails.
 pub fn positions(conn: &Connection, ids: &[String]) -> rusqlite::Result<Vec<(String, f64, Option<f64>)>> {
     let mut stmt = conn.prepare("SELECT position, duration FROM history WHERE video_id = ?1")?;
@@ -322,14 +338,23 @@ pub struct Download {
     pub error: Option<String>,
 }
 
-pub fn download_add(conn: &Connection, v: &Video, quality: u32) -> rusqlite::Result<bool> {
+pub fn download_add(conn: &Connection, v: &Video, quality: u32, auto: bool) -> rusqlite::Result<bool> {
     let added = conn.execute(
-        "INSERT OR IGNORE INTO downloads (video_id, data, quality, added) VALUES (?1, ?2, ?3, ?4)",
-        params![v.id, to_json(v), quality, now()],
+        "INSERT OR IGNORE INTO downloads (video_id, data, quality, added, auto) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![v.id, to_json(v), quality, now(), auto],
     )?;
-    // Trying again after an error.
-    conn.execute("UPDATE downloads SET error = NULL WHERE video_id = ?1 AND done = 0", [&v.id])?;
+    download_retry(conn, &v.id)?;
+    // Asked for by hand, it needn't wait for Wi-Fi any more.
+    if !auto {
+        conn.execute("UPDATE downloads SET auto = 0 WHERE video_id = ?1", [&v.id])?;
+    }
     Ok(added > 0)
+}
+
+/// Makes a failed download wait for another try.
+pub fn download_retry(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE downloads SET error = NULL WHERE video_id = ?1 AND done = 0", [id])?;
+    Ok(())
 }
 
 pub fn download_done(conn: &Connection, id: &str, files: &[String], size: u64) -> rusqlite::Result<()> {
@@ -375,10 +400,11 @@ pub fn download(conn: &Connection, id: &str) -> rusqlite::Result<Option<Download
         .map(Option::flatten)
 }
 
-/// Ids still waiting to download, newest first.
-pub fn pending_downloads(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT video_id FROM downloads WHERE done = 0 AND error IS NULL ORDER BY added DESC")?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
+/// Ids still waiting to download, newest first, and whether "Download Watch
+/// later" added them.
+pub fn pending_downloads(conn: &Connection) -> rusqlite::Result<Vec<(String, bool)>> {
+    let mut stmt = conn.prepare("SELECT video_id, auto FROM downloads WHERE done = 0 AND error IS NULL ORDER BY added DESC")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect()
 }
 
@@ -651,12 +677,12 @@ mod tests {
     fn keeps_downloads_and_playlists() {
         let conn = open(Path::new(":memory:")).unwrap();
         let v = video("abc", "UCa", 0);
-        assert!(download_add(&conn, &v, 720).unwrap());
-        assert!(!download_add(&conn, &v, 720).unwrap());
+        assert!(download_add(&conn, &v, 720, false).unwrap());
+        assert!(!download_add(&conn, &v, 720, false).unwrap());
         download_failed(&conn, "abc", "no network").unwrap();
         assert_eq!(download(&conn, "abc").unwrap().unwrap().error.as_deref(), Some("no network"));
         // Asking again clears the error.
-        download_add(&conn, &v, 720).unwrap();
+        download_add(&conn, &v, 720, false).unwrap();
         assert!(download(&conn, "abc").unwrap().unwrap().error.is_none());
         download_done(&conn, "abc", &["abc.video.mp4".into(), "abc.audio.m4a".into()], 1234).unwrap();
         let d = download(&conn, "abc").unwrap().unwrap();
@@ -723,7 +749,7 @@ mod tests {
     fn finds_one_download() {
         let conn = open(Path::new(":memory:")).unwrap();
         for id in ["a", "b", "c"] {
-            download_add(&conn, &video(id, "UCa", 0), 720).unwrap();
+            download_add(&conn, &video(id, "UCa", 0), 720, false).unwrap();
         }
         download_done(&conn, "a", &["a.mp4".into()], 10).unwrap();
         download_failed(&conn, "c", "nope").unwrap();
@@ -733,7 +759,54 @@ mod tests {
         assert_eq!((a.files, a.size, a.done), (vec!["a.mp4".to_string()], 10, true));
         assert_eq!(download(&conn, "c").unwrap().unwrap().error.as_deref(), Some("nope"));
         assert!(download(&conn, "zzz").unwrap().is_none());
-        assert_eq!(pending_downloads(&conn).unwrap(), ["b"]);
+        assert_eq!(pending_downloads(&conn).unwrap(), [("b".to_string(), false)]);
         assert_eq!(downloads(&conn).unwrap().len(), 3);
+        // A failed one can wait for another try; a finished one stays finished.
+        download_retry(&conn, "a").unwrap();
+        download_retry(&conn, "c").unwrap();
+        assert_eq!(pending_downloads(&conn).unwrap().len(), 2);
+        assert!(download(&conn, "a").unwrap().unwrap().done);
+    }
+
+    #[test]
+    fn automatic_downloads_stay_automatic_until_asked_for() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        let v = video("a", "UCa", 0);
+        let auto = |conn: &Connection| pending_downloads(conn).unwrap()[0].1;
+        download_add(&conn, &v, 720, true).unwrap();
+        assert!(auto(&conn));
+        download_add(&conn, &v, 720, false).unwrap();
+        assert!(!auto(&conn));
+        download_add(&conn, &v, 720, true).unwrap();
+        assert!(!auto(&conn));
+    }
+
+    #[test]
+    fn older_downloads_learn_which_were_automatic() {
+        let path = std::env::temp_dir().join(format!("vista-old-downloads-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = open(&path).unwrap();
+        for id in ["saved", "asked"] {
+            download_add(&conn, &video(id, "UCa", 0), 720, false).unwrap();
+        }
+        later_set(&conn, &video("saved", "UCa", 0), true).unwrap();
+        conn.execute_batch("ALTER TABLE downloads DROP COLUMN auto").unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let mut pending = pending_downloads(&open(&path).unwrap()).unwrap();
+            pending.sort();
+            assert_eq!(pending, [("asked".to_string(), false), ("saved".to_string(), true)]);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn knows_everything_watched() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        for n in 0..600 {
+            history_add(&conn, &video(&format!("v{n}"), "UCa", 0)).unwrap();
+        }
+        let watched = watched_ids(&conn).unwrap();
+        assert!(watched.len() == 600 && watched.contains("v0") && watched.contains("v599"));
     }
 }

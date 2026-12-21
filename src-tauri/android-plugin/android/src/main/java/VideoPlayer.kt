@@ -822,6 +822,13 @@ object VideoPlayer {
 
         override fun onVideoSizeChanged(videoSize: VideoSize) = updatePip()
 
+        /** Seeks from the player's own controls too: the ticker mustn't take one for playback running into a segment. */
+        override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                lastPosition = new.positionMs / 1000.0
+            }
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             emit(
                 "error",
