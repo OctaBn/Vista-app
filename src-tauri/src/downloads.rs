@@ -368,7 +368,8 @@ impl Downloads {
             let youtube = quiet_until.is_none_or(|t| Instant::now() >= t);
             let next = if may_try && youtube { this.take_next(net.unmetered) } else { None };
             let Some(mut job) = next else {
-                let (why, title) = match (may_try, youtube) {
+                // Not `may_try`: the odd try without a connection doesn't make one.
+                let (why, title) = match (net.online || works, youtube) {
                     (false, _) => (Waiting::Connection, Some("Waiting for a connection")),
                     (true, false) => (Waiting::Youtube, Some("Waiting for YouTube")),
                     // It can take days, so it doesn't keep the app running.
@@ -405,6 +406,8 @@ impl Downloads {
                 }
                 Err(_) if this.cancelled(&id) => {}
                 Err(e) if e == METERED => {
+                    // What worked was the Wi-Fi that's gone.
+                    works = false;
                     if this.requeue(job, false) {
                         continue;
                     }
