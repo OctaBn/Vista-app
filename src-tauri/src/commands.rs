@@ -669,6 +669,12 @@ pub fn download_add(app: AppHandle, state: State<'_, AppState>, video: Video, qu
     Ok(())
 }
 
+/// Downloads hold still while the video being watched loads.
+#[tauri::command]
+pub fn video_loading(state: State<'_, AppState>, loading: bool) {
+    state.downloads.video_loading(loading);
+}
+
 #[tauri::command]
 pub fn download_remove(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.downloads.remove(&id);

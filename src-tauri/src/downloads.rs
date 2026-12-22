@@ -40,6 +40,11 @@ const CHECK: Duration = Duration::from_secs(5);
 const OFFLINE_TRY: Duration = Duration::from_secs(60);
 /// How long the notification keeps the app running while nothing can download.
 const PATIENCE: Duration = Duration::from_secs(30 * 60);
+/// How long downloads hold still for a video that is loading, at most.
+const MAKE_WAY: Duration = Duration::from_secs(40);
+const MAKE_WAY_CHECK: Duration = Duration::from_millis(100);
+/// How long one [`CHUNK`] may take.
+const READ_TIME: Duration = Duration::from_secs(120);
 /// Why an automatic download stopped: Wi-Fi turned into mobile data.
 const METERED: &str = "waiting for Wi-Fi";
 
@@ -159,6 +164,8 @@ pub struct Downloads {
     /// Set to the current video's id to stop it.
     cancel: Mutex<Option<String>>,
     waiting: Mutex<Option<Waiting>>,
+    /// Since when the video being watched is loading (the page says).
+    loading: Mutex<Option<Instant>>,
     /// For the notification (see [`notify`]).
     report: watch::Sender<Report>,
 }
@@ -175,6 +182,7 @@ impl Downloads {
             current: Mutex::new(None),
             cancel: Mutex::new(None),
             waiting: Mutex::new(None),
+            loading: Mutex::new(None),
             report: watch::Sender::new(Report::default()),
         }
     }
@@ -228,6 +236,16 @@ impl Downloads {
     /// What the waiting videos are waiting for, besides their turn.
     pub fn waiting(&self) -> Option<Waiting> {
         *self.waiting.lock().unwrap()
+    }
+
+    /// Whether the video being watched is loading. Downloads hold still then,
+    /// so it gets the whole connection.
+    pub fn video_loading(&self, loading: bool) {
+        *self.loading.lock().unwrap() = loading.then(Instant::now);
+    }
+
+    fn makes_way(&self) -> bool {
+        self.loading.lock().unwrap().is_some_and(|since| since.elapsed() < MAKE_WAY)
     }
 
     /// Tells the page what the waiting videos are waiting for, when it changes.
@@ -353,6 +371,9 @@ impl Downloads {
                     this.wake.notified().await;
                 }
                 continue;
+            }
+            while this.makes_way() {
+                tokio::time::sleep(MAKE_WAY_CHECK).await;
             }
             let net = network(&app).await;
             let may_try = if net.online || works {
@@ -621,6 +642,23 @@ fn range_complete(pos: u64, content_range: &str) -> bool {
     pos > 0 && content_range.strip_prefix("bytes */").and_then(|s| s.parse().ok()) == Some(pos)
 }
 
+/// The whole answer, held up while the video being watched is loading. That
+/// time doesn't count towards [`READ_TIME`].
+async fn read_body(downloads: &Downloads, id: &str, mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut left = READ_TIME;
+    loop {
+        let began = Instant::now();
+        let read = tokio::time::timeout(left, resp.chunk()).await.map_err(|_| "timed out")?;
+        let Some(bytes) = read.map_err(|e| e.to_string())? else { return Ok(body) };
+        left = left.saturating_sub(began.elapsed());
+        body.extend_from_slice(&bytes);
+        while downloads.makes_way() && !downloads.cancelled(id) {
+            tokio::time::sleep(MAKE_WAY_CHECK).await;
+        }
+    }
+}
+
 /// Appends `url` to `path` in [`CHUNK`]-sized requests, starting from what's
 /// already in the file.
 async fn fetch_to_file(
@@ -650,7 +688,7 @@ async fn fetch_to_file(
             return Err(METERED.into());
         }
         let end = total.map_or(pos + CHUNK - 1, |t| (pos + CHUNK).min(t) - 1);
-        let mut req = state.http.get(url).timeout(Duration::from_secs(120));
+        let mut req = state.http.get(url);
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -697,7 +735,7 @@ async fn fetch_to_file(
                 .and_then(|v| v.rsplit('/').next())
                 .and_then(|v| v.parse().ok());
         }
-        let bytes = match resp.bytes().await {
+        let bytes = match read_body(&state.downloads, id, resp).await {
             Ok(b) => b,
             Err(e) => {
                 attempt += 1;
@@ -744,6 +782,46 @@ mod tests {
 
     fn ids(d: &Downloads) -> Vec<String> {
         d.queue.lock().unwrap().iter().map(|j| j.id.clone()).collect()
+    }
+
+    #[test]
+    fn downloads_make_way_for_a_loading_video_but_not_forever() {
+        let d = queue(&[]);
+        assert!(!d.makes_way());
+        d.video_loading(true);
+        assert!(d.makes_way());
+        d.video_loading(false);
+        assert!(!d.makes_way());
+        *d.loading.lock().unwrap() = Instant::now().checked_sub(MAKE_WAY);
+        assert!(!d.makes_way());
+    }
+
+    #[test]
+    fn a_running_download_stops_reading_while_a_video_loads() {
+        use std::io::{Read, Write};
+        const SIZE: usize = 20 << 20;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let _ = c.read(&mut [0; 4096]);
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+            let _ = c.write_all(&vec![7; SIZE]);
+        });
+        let d = std::sync::Arc::new(queue(&[]));
+        d.video_loading(true);
+        let loaded = d.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            loaded.video_loading(false);
+        });
+        let began = Instant::now();
+        let body = tauri::async_runtime::block_on(async {
+            let resp = reqwest::Client::new().get(url).send().await.unwrap();
+            read_body(&d, "a", resp).await.unwrap()
+        });
+        assert!(began.elapsed() >= Duration::from_millis(500));
+        assert!(body.len() == SIZE && body.iter().all(|b| *b == 7));
     }
 
     #[test]

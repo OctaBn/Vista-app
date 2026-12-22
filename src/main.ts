@@ -2304,10 +2304,30 @@ async function openVideo(v: Video, startAt?: number) {
   void startPlayback(v, start, myToken);
 }
 
+/** The try (`playToken`) whose streams are being found, and what the downloads were last told. */
+let starting: number | null = null;
+let toldLoading = false;
+
+/** Downloads hold still while the video loads, so it gets the whole connection. */
+function tellLoading() {
+  const loading = starting === playToken || player.state.buffering;
+  if (loading === toldLoading) return;
+  toldLoading = loading;
+  void api.videoLoading(loading).catch(() => {});
+}
+
+player.on((e) => {
+  if (e.type === "state") tellLoading();
+});
+
 async function startPlayback(v: Video, start: number, myToken: number, quality = settings.quality, fresh = false) {
   if (myToken !== token || !current) return;
   const myPlay = ++playToken;
   const began = Date.now();
+  starting = myPlay;
+  // Each try gets its full time.
+  toldLoading = false;
+  tellLoading();
   setOverlay(`<img class="slot-thumb" alt="" src="${esc(sharpThumb(v.thumbnail))}" />${spinner("Getting the video…")}`);
   // On first launch, the worker may still be unpacking Python.
   const slow = window.setTimeout(() => {
@@ -2332,6 +2352,8 @@ async function startPlayback(v: Video, start: number, myToken: number, quality =
     playerStopped(`<img class="slot-thumb dim" alt="" src="${esc(v.thumbnail)}" />`, text, retry);
   } finally {
     clearTimeout(slow);
+    if (starting === myPlay) starting = null;
+    tellLoading();
   }
 }
 

@@ -204,6 +204,7 @@ pub fn run() {
             commands::downloads_list,
             commands::download_add,
             commands::download_remove,
+            commands::video_loading,
             commands::feed,
             commands::recommendations,
             commands::topic,

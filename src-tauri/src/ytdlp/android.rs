@@ -279,7 +279,8 @@ impl YtDlp {
         // Prefer `visionos` ahead of `tv_samsung` on initial lookups: `tv_samsung`
         // frequently carries 5-30 s server-side pre-roll ad 403 delays, whereas
         // `visionos` (and yt-dlp's automatic fallbacks for kids/live videos) starts
-        // immediately. Retries after a CDN 403 fall back to yt-dlp's default order.
+        // immediately. `player_cache.py` only asks `tv_samsung` when `visionos` has
+        // nothing to play. Retries after a CDN 403 fall back to yt-dlp's default order.
         // For 001 players yt-dlp's embed ES6 script is smaller to prepare.
         // Keep its other defaults, including exceptions for specific players.
         const FAST_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung";

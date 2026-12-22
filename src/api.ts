@@ -249,6 +249,8 @@ export const api = {
   videoStatus: (id: string) => invoke<{ later: boolean; download: DownloadItem | null }>("video_status", { id }),
   /** With `auto`, only on Wi-Fi. */
   downloadAdd: (video: Video, quality: number, auto = false) => invoke<void>("download_add", { video, quality, auto }),
+  /** Downloads hold still while the video being watched loads. */
+  videoLoading: (loading: boolean) => invoke<void>("video_loading", { loading }),
   downloadRemove: (id: string) => invoke<void>("download_remove", { id }),
   feed: (refresh: boolean, shorts: boolean) => invoke<Feed>("feed", { refresh, shorts }),
   recommendations: (refresh: boolean) =>
