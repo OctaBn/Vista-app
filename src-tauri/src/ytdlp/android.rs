@@ -19,9 +19,6 @@ pub struct YtDlp {
     /// yt-dlp keeps what it worked out about YouTube's player code here, so
     /// later runs skip the slow part. Its default (~/.cache) isn't writable.
     cache: PathBuf,
-    /// Holds `player_cache.py`, which lets yt-dlp keep YouTube's prepared
-    /// player script; `None` if it couldn't be written.
-    plugin_dir: Option<String>,
     /// `worker.py`, which the plugin keeps running so videos don't wait for
     /// Python to start; `None` if it couldn't be written (runs then start
     /// their own Python, as before).
@@ -45,16 +42,6 @@ const PLAYER_CACHE_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Don't wipe and rebuild the prepared player on every single broken video.
 const CACHE_WIPE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
-/// Writes Vista's yt-dlp plugin where `--plugin-dirs` finds it.
-fn install_plugin(bin_dir: &Path) -> Option<String> {
-    let root = bin_dir.join("ytdlp-plugins");
-    // yt-dlp looks for plugin packages inside the folder it's given.
-    let dir = root.join("vista").join("yt_dlp_plugins").join("extractor");
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::write(dir.join("vista_player_cache.py"), include_str!("player_cache.py")).ok()?;
-    Some(root.to_string_lossy().into_owned())
-}
-
 /// Writes the worker script the plugin runs (see `YtdlpWorker.kt`).
 fn install_worker(bin_dir: &Path) -> Option<String> {
     let path = bin_dir.join("ytdlp-worker.py");
@@ -65,6 +52,8 @@ fn install_worker(bin_dir: &Path) -> Option<String> {
 
 impl YtDlp {
     pub fn new(app: AppHandle, bin_dir: PathBuf) -> Self {
+        // Older versions kept a yt-dlp plugin here; the bundled copy now does what it did.
+        let _ = std::fs::remove_dir_all(bin_dir.join("ytdlp-plugins"));
         Self {
             app,
             cache: bin_dir.join("cache"),
@@ -74,7 +63,6 @@ impl YtDlp {
             version: OnceCell::new(),
             last_cache_wipe: Mutex::new(None),
             cache_users: Arc::default(),
-            plugin_dir: install_plugin(&bin_dir),
             worker: install_worker(&bin_dir),
         }
         .trim_player_cache()
@@ -257,8 +245,8 @@ impl YtDlp {
     }
 
     /// The official copy, once, in a Python of its own (so the two copies'
-    /// modules never mix), without Vista's player plugin, which is written
-    /// for the bundled copy.
+    /// modules never mix), without the options
+    /// only the bundled copy knows.
     async fn run_official(&self, args: &[&str], archive: PathBuf) -> Result<Value, String> {
         let cache = self.official_cache.to_string_lossy();
         let args: Vec<String> = super::BASE_ARGS
@@ -279,22 +267,20 @@ impl YtDlp {
         // Prefer `visionos` ahead of `tv_samsung` on initial lookups: `tv_samsung`
         // frequently carries 5-30 s server-side pre-roll ad 403 delays, whereas
         // `visionos` (and yt-dlp's automatic fallbacks for kids/live videos) starts
-        // immediately. `player_cache.py` only asks `tv_samsung` when `visionos` has
-        // nothing to play. Retries after a CDN 403 fall back to yt-dlp's default order.
+        // immediately. With the fork's `stop_when_playable` it only asks `tv_samsung`
+        // when `visionos` has nothing to play. Retries after a CDN 403 fall back to yt-dlp's default order.
         // For 001 players yt-dlp's embed ES6 script is smaller to prepare.
         // Keep its other defaults, including exceptions for specific players.
-        const FAST_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung";
-        const FAST_COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;player_js_variant=default,001>embed_es6_tcl";
+        const FAST_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;stop_when_playable=true";
+        const FAST_COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;stop_when_playable=true;player_js_variant=default,001>embed_es6_tcl";
         const DEFAULT_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs";
         const DEFAULT_COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_js_variant=default,001>embed_es6_tcl";
         let (normal, compact) = if fast_client { (FAST_NORMAL, FAST_COMPACT) } else { (DEFAULT_NORMAL, DEFAULT_COMPACT) };
         let run = async |options: &str| {
-            let plugins = self.plugin_dir.as_deref().map(|d| ["--plugin-dirs", d]);
             let args: Vec<String> = super::BASE_ARGS
                 .iter()
                 .copied()
                 .chain(["--cache-dir", &cache])
-                .chain(plugins.into_iter().flatten())
                 .chain(["--extractor-args", options])
                 .chain(args.iter().copied())
                 .map(str::to_string)
