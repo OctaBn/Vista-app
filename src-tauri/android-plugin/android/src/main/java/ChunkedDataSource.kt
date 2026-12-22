@@ -123,7 +123,7 @@ class ChunkedDataSource(
 
     companion object {
         const val CHUNK = 10L * 1024 * 1024
-        const val DEFAULT_RETRY_WINDOW_MS = 5_000L
+        const val DEFAULT_RETRY_WINDOW_MS = 1_500L
         const val MAX_RETRY_WINDOW_MS = 35_000L
         const val RETRY_STEP_MS = 400L
         const val MAX_RETRIES = 40

@@ -54,11 +54,14 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.PlayerView
 import app.tauri.annotation.InvokeArg
@@ -375,6 +378,13 @@ object VideoPlayer {
                 player = p
             }
 
+    /** [ChunkedDataSource] has retried a 403 for long enough: get other links instead of asking again. */
+    private val refusalsAreFinal = object : DefaultLoadErrorHandlingPolicy() {
+        override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+            if ((info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode == 403) C.TIME_UNSET
+            else super.getRetryDelayMsFor(info)
+    }
+
     fun load(args: LoadArgs) {
         val p = player()
         val headers = args.headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
@@ -399,7 +409,7 @@ object VideoPlayer {
             if (url.startsWith("/")) {
                 ProgressiveMediaSource.Factory(files).createMediaSource(item(Uri.fromFile(File(url)).toString()))
             } else {
-                ProgressiveMediaSource.Factory(chunked).createMediaSource(item(url))
+                ProgressiveMediaSource.Factory(chunked).setLoadErrorHandlingPolicy(refusalsAreFinal).createMediaSource(item(url))
             }
         val source: MediaSource = when {
             args.hlsUrl != null -> HlsMediaSource.Factory(http).createMediaSource(item(args.hlsUrl!!))

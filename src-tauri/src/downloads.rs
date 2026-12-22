@@ -93,7 +93,7 @@ fn is_network(error: &str) -> bool {
 
 /// Whether YouTube refuses for now, whichever video is asked for. Going on
 /// with the next ones would only fail them all, and annoy it more.
-fn is_refusal(error: &str) -> bool {
+pub fn is_refusal(error: &str) -> bool {
     let error = error.to_lowercase();
     ["requires verification", "not a bot", "rate-limited", "captcha challenge", "too many requests", "http error 429", "youtube returned 429"].iter().any(|w| error.contains(w))
 }
@@ -573,7 +573,7 @@ async fn download(app: &AppHandle, id: &str) -> Result<(), String> {
 async fn download_streams(app: &AppHandle, item: &db::Download) -> Result<(), String> {
     let state = app.state::<AppState>();
     let id = &item.video.id;
-    let resolved = state.streams.get(&state.ytdlp, id).await?;
+    let resolved = state.streams.get(&state.http, &state.ytdlp, id).await?;
     if resolved.live {
         return Err("Live streams can't be downloaded.".into());
     }

@@ -151,10 +151,9 @@ pub async fn play(
     if let Some(files) = saved.as_ref().and_then(|d| state.downloads.files(d)) {
         return play_saved(&app, &state, video, files, start, &skip, seq).await;
     }
-    let resolve = state.streams.resolve(&state.ytdlp, &video.id, fresh);
-    let (resolved, segments) = tokio::join!(resolve, extras::segments(&state.http, &video.id, &skip));
+    let resolve = state.streams.resolve(&state.http, &state.ytdlp, &video.id, fresh);
+    let (resolved, segments) = tokio::join!(resolve, quick_segments(&state, &video.id, &skip));
     let resolved = resolved?;
-    let segments = segments.unwrap_or_default();
     let choice = player::choose(&resolved, quality);
     // Desktop always plays the one file with sound and picture together.
     let (qualities, quality) = if cfg!(desktop) {
@@ -203,6 +202,16 @@ pub async fn play(
     Ok(info)
 }
 
+/// What to skip, if SponsorBlock answers soon: offline or when it's down, the
+/// video shouldn't wait for it.
+async fn quick_segments(state: &AppState, id: &str, skip: &[String]) -> Vec<extras::Segment> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), extras::segments(&state.http, id, skip))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
 async fn play_saved(
     app: &AppHandle,
     state: &AppState,
@@ -212,12 +221,7 @@ async fn play_saved(
     skip: &[String],
     seq: u64,
 ) -> CmdResult<PlayInfo> {
-    // Offline, SponsorBlock can't answer; don't keep the video waiting for it.
-    let segments = tokio::time::timeout(std::time::Duration::from_secs(3), extras::segments(&state.http, &video.id, skip))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let segments = quick_segments(state, &video.id, skip).await;
     let path = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
     let mut args = LoadArgs {
         id: video.id.clone(),
@@ -263,7 +267,11 @@ pub fn prefetch(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) {
             if state.streams.contains(&id) || db::download(&state.db.lock().unwrap(), &id).ok().flatten().is_some_and(|d| d.done) {
                 continue;
             }
-            let _ = state.streams.get(&state.ytdlp, &id).await;
+            if state.streams.prepare(&state.http, &state.ytdlp, &id).await.is_err() {
+                // Likely offline, or YouTube wants fewer lookups: leave out the rest of these.
+                while state.prefetch.lock().unwrap().take_next().is_some() {}
+                break;
+            }
         }
     });
 }

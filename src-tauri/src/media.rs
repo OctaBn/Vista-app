@@ -87,6 +87,101 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+/// The ways to look a video up, quickest first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    /// YouTube's fast client. YouTube sometimes gives out links that it then
+    /// refuses, however long the player waits.
+    Fast,
+    /// yt-dlp's own choice of clients: slower, but its links worked then.
+    DefaultClients,
+    /// The official yt-dlp, in a Python of its own. It takes a phone half a minute.
+    Official,
+}
+
+/// Looks a video up until YouTube accepts the links.
+struct Search {
+    /// YouTube just refused the links from the first step.
+    refused: bool,
+    found: Option<Resolved>,
+    error: Option<String>,
+}
+
+impl Search {
+    fn new(refused: bool) -> Self {
+        Self { refused, found: None, error: None }
+    }
+
+    fn steps(&self) -> &'static [Step] {
+        let all = &[Step::Fast, Step::DefaultClients, Step::Official];
+        if self.refused { &all[1..] } else { all }
+    }
+
+    /// Takes one step's answer. Returns what to stop with, or None to go on.
+    fn add(&mut self, answer: Result<Option<Resolved>, String>, accepted: bool) -> Option<Result<Resolved, String>> {
+        match answer {
+            Ok(Some(stream)) if accepted => return Some(Ok(stream)),
+            Ok(Some(stream)) => self.found = Some(stream),
+            Ok(None) => {}
+            // YouTube wants to be left alone; asking in other ways would only annoy it more.
+            Err(e) if crate::downloads::is_refusal(&e) => return Some(self.found.take().ok_or(e)),
+            // It tried the official copy already, where that could help.
+            Err(e) if self.found.is_none() && !self.refused => return Some(Err(e)),
+            Err(e) => self.error = Some(e),
+        }
+        None
+    }
+
+    /// Nothing was accepted: the last links found, for the player to try.
+    fn finish(self) -> Result<Resolved, String> {
+        let error = self.error;
+        self.found.ok_or_else(|| error.unwrap_or_else(|| "yt-dlp found no streams for this video".into()))
+    }
+}
+
+/// A link can be refused for a moment after it's issued.
+const REFUSED_FOR: Duration = Duration::from_millis(1200);
+
+/// Whether YouTube hands out what the player is about to ask for.
+async fn accepted(http: &reqwest::Client, stream: &Resolved) -> bool {
+    // The desktop player and live streams wait for their links themselves.
+    if cfg!(desktop) || stream.live {
+        return true;
+    }
+    let choice = crate::player::choose(stream, 1080);
+    match (choice.video, choice.audio, choice.muxed) {
+        (Some(v), Some(a), _) => {
+            let (v, a) = tokio::join!(link_accepted(http, stream, v), link_accepted(http, stream, a));
+            v && a
+        }
+        (_, _, Some(m)) => link_accepted(http, stream, m).await,
+        _ => true,
+    }
+}
+
+/// Anything but a clear refusal counts as yes: the player has its own retries.
+async fn link_accepted(http: &reqwest::Client, stream: &Resolved, format: &crate::ytdlp::Format) -> bool {
+    // Not ready until then (an ad would play first); the player waits for it.
+    if format.available_at.is_some_and(|t| t > now_secs()) {
+        return true;
+    }
+    let began = Instant::now();
+    loop {
+        let mut request = http.get(&format.url).timeout(Duration::from_secs(4));
+        for (k, v) in &stream.headers {
+            request = request.header(k.as_str(), v.as_str());
+        }
+        match request.header(header::RANGE, "bytes=0-1").send().await {
+            Ok(r) if r.status() == 403 => {}
+            _ => return true,
+        }
+        if began.elapsed() >= REFUSED_FOR {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
 /// Keep one worker and only the most recent batch of suggestions.
 #[derive(Default)]
 pub struct Prefetch {
@@ -125,10 +220,10 @@ impl StreamCache {
         map.retain(|_, entry| entry.reusable(now));
         // Replace a rejected URL and reserve the retry in one lock. A
         // concurrent download must join the retry instead of caching the bad URL.
-        let mut try_official = false;
+        let mut refused = false;
         if fresh {
             if let Some(entry) = map.remove(&key) {
-                try_official = entry.cell.get().is_some_and(|c| {
+                refused = entry.cell.get().is_some_and(|c| {
                     !c.stream.from_official && now.saturating_sub(c.fetched_at) < 300
                         && c.stream.resolved_at.elapsed() < Duration::from_secs(300)
                 });
@@ -146,29 +241,48 @@ impl StreamCache {
         }
         let cell = Arc::new(OnceCell::new());
         map.insert(key, Entry { used: Instant::now(), cell: cell.clone() });
-        (cell, try_official)
+        (cell, refused)
     }
 
-    pub async fn get(&self, ytdlp: &YtDlp, id: &str) -> Result<Arc<Resolved>, String> {
-        self.resolve(ytdlp, id, false).await
+    pub async fn get(&self, http: &reqwest::Client, ytdlp: &YtDlp, id: &str) -> Result<Arc<Resolved>, String> {
+        self.resolve(http, ytdlp, id, false).await
     }
 
-    pub async fn resolve(&self, ytdlp: &YtDlp, id: &str, fresh: bool) -> Result<Arc<Resolved>, String> {
-        let (cell, try_official) = if fresh {
+    pub async fn resolve(&self, http: &reqwest::Client, ytdlp: &YtDlp, id: &str, fresh: bool) -> Result<Arc<Resolved>, String> {
+        let (cell, refused) = if fresh {
             self.lookup_for_play(id.to_string(), true)
         } else {
             (self.lookup(id.to_string()), false)
         };
         let cached = cell.get_or_try_init(|| async {
-            if try_official {
-                if let Ok(Some(stream)) = ytdlp.resolve_official(id).await {
-                    return Ok(Cached::new(stream));
+            let mut search = Search::new(refused);
+            for step in search.steps() {
+                let answer = match step {
+                    Step::Fast => ytdlp.resolve(id).await.map(Some),
+                    Step::DefaultClients => ytdlp.resolve_default_clients(id).await.map(Some),
+                    Step::Official => ytdlp.resolve_official(id).await,
+                };
+                let accepted = match &answer {
+                    Ok(Some(stream)) => accepted(http, stream).await,
+                    _ => false,
+                };
+                if let Some(result) = search.add(answer, accepted) {
+                    return result.map(Cached::new);
                 }
-                return ytdlp.resolve_default_clients(id).await.map(Cached::new);
             }
-            ytdlp.resolve(id).await.map(Cached::new)
+            search.finish().map(Cached::new)
         }).await?;
         Ok(cached.stream.clone())
+    }
+
+    /// Looks a video up ahead of time, once: if YouTube refuses the links,
+    /// nothing is kept, and the slower ways wait until someone opens it.
+    pub async fn prepare(&self, http: &reqwest::Client, ytdlp: &YtDlp, id: &str) -> Result<(), String> {
+        let cell = self.lookup(id.to_string());
+        cell.get_or_try_init(|| async {
+            let stream = ytdlp.resolve(id).await?;
+            if accepted(http, &stream).await { Ok(Cached::new(stream)) } else { Err("YouTube refused the links".to_string()) }
+        }).await.map(|_| ())
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -253,7 +367,7 @@ async fn serve_youtube(state: &AppState, id: &str, (start, req_end): (u64, Optio
     }
     let bad_gateway = |e: String| (StatusCode::BAD_GATEWAY, e);
     for attempt in 1..=MAX_ATTEMPTS {
-        let resolved = state.streams.get(&state.ytdlp, id).await.map_err(bad_gateway)?;
+        let resolved = state.streams.get(&state.http, &state.ytdlp, id).await.map_err(bad_gateway)?;
         let stream = crate::player::choose(&resolved, 360)
             .muxed
             .cloned()
@@ -552,11 +666,45 @@ mod stream_tests {
             let mut s = stream("https://cdn/video");
             s.from_official = official;
             assert!(first.set(Cached::fetched_at(s, now_secs() - age)).is_ok());
-            let (pending, try_official) = cache.lookup_for_play("a".into(), true);
-            assert_eq!(try_official, retry);
+            let (pending, refused) = cache.lookup_for_play("a".into(), true);
+            assert_eq!(refused, retry);
             assert!(!Arc::ptr_eq(&first, &pending));
             assert!(Arc::ptr_eq(&pending, &cache.lookup("a".into())));
         }
+    }
+
+    #[test]
+    fn goes_on_to_the_next_lookup_until_links_are_accepted() {
+        use Step::*;
+        // Which steps run, and whose links win, when `works` gives accepted links and `fails` finds none.
+        let run = |refused: bool, works: Option<Step>, fails: &[Step]| {
+            let mut search = Search::new(refused);
+            let mut tried = Vec::new();
+            for &step in search.steps() {
+                tried.push(step);
+                let answer = if fails.contains(&step) { Err(format!("{step:?} failed")) } else { Ok(Some(stream(&format!("{step:?}")))) };
+                if let Some(result) = search.add(answer, works == Some(step)) {
+                    return (tried, result.map(|s| s.formats[0].url.clone()));
+                }
+            }
+            (tried, search.finish().map(|s| s.formats[0].url.clone()))
+        };
+        assert_eq!(run(false, Some(Fast), &[]), (vec![Fast], Ok("Fast".into())));
+        assert_eq!(run(false, Some(DefaultClients), &[]), (vec![Fast, DefaultClients], Ok("DefaultClients".into())));
+        // The player was refused: not the same links again, and the half-minute one last.
+        assert_eq!(run(true, Some(DefaultClients), &[]), (vec![DefaultClients], Ok("DefaultClients".into())));
+        assert_eq!(run(true, Some(Official), &[DefaultClients]), (vec![DefaultClients, Official], Ok("Official".into())));
+        // A video that can't be looked up at all says so at once.
+        assert_eq!(run(false, None, &[Fast]), (vec![Fast], Err("Fast failed".into())));
+        // Refused links are still better than none.
+        assert_eq!(run(false, None, &[Official]).1, Ok("DefaultClients".into()));
+        assert_eq!(run(true, None, &[DefaultClients, Official]).1, Err("Official failed".into()));
+        // A bot check ends it, with the links there are.
+        let bot = || Err("YouTube requires verification. Try again later.".to_string());
+        assert!(Search::new(true).add(bot(), false).is_some_and(|r| r.is_err()));
+        let mut search = Search::new(false);
+        assert!(search.add(Ok(Some(stream("Fast"))), false).is_none());
+        assert_eq!(search.add(bot(), false).unwrap().unwrap().formats[0].url, "Fast");
     }
 
     #[test]

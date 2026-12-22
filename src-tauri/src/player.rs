@@ -95,8 +95,9 @@ pub struct PlayInfo {
     pub offline: bool,
 }
 
-/// Minimum progressive 403 retry window on Android (matches legacy 5 s backoff).
-pub const MIN_RETRY_WINDOW_MS: u64 = 5_000;
+/// How long the Android player retries a 403 at least. Short: `StreamCache` has
+/// checked the links, and one refused for longer than this stays refused.
+pub const MIN_RETRY_WINDOW_MS: u64 = 1_500;
 /// Upper bound on waiting for a YouTube `available_at` pre-roll timestamp so
 /// 15-30 s unskippable ad delays on fallback clients succeed while clock skew
 /// or persistent 403s still reach fallback.
@@ -243,7 +244,7 @@ mod tests {
 
     #[test]
     fn retry_window_bounds_available_at_for_preroll_and_skew() {
-        // Missing or past available_at keeps the 5 s baseline window.
+        // Missing or past available_at keeps the short baseline window.
         assert_eq!(retry_window_ms(None, 1000), MIN_RETRY_WINDOW_MS);
         assert_eq!(retry_window_ms(Some(990), 1000), MIN_RETRY_WINDOW_MS);
         // A URL ready at +9 s gets a fixed 10 s monotonic window, so retrying at 7 s

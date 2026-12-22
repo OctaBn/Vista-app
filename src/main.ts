@@ -257,10 +257,6 @@ function videoCard(v: Video, opts: { compact?: boolean; extra?: SheetItem[]; rea
       void openVideo(v);
     }
   });
-  // A head start: the touch comes a moment before the tap.
-  card.addEventListener("pointerdown", (e) => {
-    if (!(e.target as HTMLElement).closest(".more, .avatar")) prefetch([v.id]);
-  }, { once: true });
   swipeToQueue(card, v);
   return card;
 }
