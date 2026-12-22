@@ -125,6 +125,14 @@ impl Search {
             Ok(None) => {}
             // YouTube wants to be left alone; asking in other ways would only annoy it more.
             Err(e) if crate::downloads::is_refusal(&e) => return Some(self.found.take().ok_or(e)),
+            // The links of a stream that just ended are missing now and then, so ask once
+            // more. Not a third time: it may simply have no recording.
+            Err(e) if e.to_lowercase().contains("live event has ended") => {
+                if self.error.is_some() {
+                    return Some(self.found.take().ok_or(e));
+                }
+                self.error = Some(e);
+            }
             // It tried the official copy already, where that could help.
             Err(e) if self.found.is_none() && !self.refused => return Some(Err(e)),
             Err(e) => self.error = Some(e),
@@ -699,6 +707,14 @@ mod stream_tests {
         // Refused links are still better than none.
         assert_eq!(run(false, None, &[Official]).1, Ok("DefaultClients".into()));
         assert_eq!(run(true, None, &[DefaultClients, Official]).1, Err("Official failed".into()));
+        // A stream that just ended gets one more try, and not the half-minute one.
+        let ended = || Err("ERROR: [youtube] abc: This live event has ended.".to_string());
+        let mut search = Search::new(false);
+        assert!(search.add(ended(), false).is_none());
+        assert_eq!(search.add(Ok(Some(stream("DefaultClients"))), true).unwrap().unwrap().formats[0].url, "DefaultClients");
+        let mut search = Search::new(false);
+        assert!(search.add(ended(), false).is_none());
+        assert!(search.add(ended(), false).is_some_and(|r| r.is_err()));
         // A bot check ends it, with the links there are.
         let bot = || Err("YouTube requires verification. Try again later.".to_string());
         assert!(Search::new(true).add(bot(), false).is_some_and(|r| r.is_err()));
