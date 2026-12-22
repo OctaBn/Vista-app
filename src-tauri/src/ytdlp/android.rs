@@ -253,7 +253,7 @@ impl YtDlp {
             .iter()
             .copied()
             .chain(["--cache-dir", &cache])
-            .chain(["--extractor-args", "youtube:skip=dash,translated_subs"])
+            .chain(["--extractor-args", "youtube:formats=incomplete;skip=dash,translated_subs"])
             .chain(args.iter().copied())
             .map(str::to_string)
             .collect();
@@ -271,10 +271,12 @@ impl YtDlp {
         // when `visionos` has nothing to play. Retries after a CDN 403 fall back to yt-dlp's default order.
         // For 001 players yt-dlp's embed ES6 script is smaller to prepare.
         // Keep its other defaults, including exceptions for specific players.
-        const FAST_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;stop_when_playable=true";
-        const FAST_COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;stop_when_playable=true;player_js_variant=default,001>embed_es6_tcl";
-        const DEFAULT_NORMAL: &str = "youtube:skip=dash,vod_hls,translated_subs";
-        const DEFAULT_COMPACT: &str = "youtube:skip=dash,vod_hls,translated_subs;player_js_variant=default,001>embed_es6_tcl";
+        // `formats=incomplete` keeps the HLS playlist of a stream that just ended:
+        // until YouTube has processed it, that's all Vista can play of it.
+        const FAST_NORMAL: &str = "youtube:formats=incomplete;skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;stop_when_playable=true";
+        const FAST_COMPACT: &str = "youtube:formats=incomplete;skip=dash,vod_hls,translated_subs;player_client=visionos,tv_samsung;stop_when_playable=true;player_js_variant=default,001>embed_es6_tcl";
+        const DEFAULT_NORMAL: &str = "youtube:formats=incomplete;skip=dash,vod_hls,translated_subs";
+        const DEFAULT_COMPACT: &str = "youtube:formats=incomplete;skip=dash,vod_hls,translated_subs;player_js_variant=default,001>embed_es6_tcl";
         let (normal, compact) = if fast_client { (FAST_NORMAL, FAST_COMPACT) } else { (DEFAULT_NORMAL, DEFAULT_COMPACT) };
         let run = async |options: &str| {
             let args: Vec<String> = super::BASE_ARGS

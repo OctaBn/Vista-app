@@ -15,7 +15,8 @@ pub struct Choice<'a> {
     pub audio: Option<&'a Format>,
     /// Picture and sound in one file (desktop, and videos without separate streams).
     pub muxed: Option<&'a Format>,
-    /// A live stream's HLS playlist.
+    /// The HLS playlist of a live stream, or of one that ended so recently
+    /// that YouTube has no normal files of it yet.
     pub hls: Option<&'a str>,
     /// Every quality on offer, best first.
     pub heights: Vec<u32>,
@@ -34,15 +35,8 @@ fn plain(f: &Format) -> bool {
 }
 
 pub fn choose(r: &Resolved, quality: u32) -> Choice<'_> {
-    let hls = if r.live {
-        r.formats
-            .iter()
-            .filter(|f| f.protocol.starts_with("m3u8"))
-            .max_by(|a, b| a.height.cmp(&b.height))
-            .and_then(|f| f.manifest_url.as_deref().or(Some(f.url.as_str())))
-    } else {
-        None
-    };
+    // A running stream's other links are only pieces of it.
+    let plain = |f: &Format| plain(f) && !r.live;
     let videos: Vec<&Format> = r
         .formats
         .iter()
@@ -76,6 +70,15 @@ pub fn choose(r: &Resolved, quality: u32) -> Choice<'_> {
         .iter()
         .filter(|f| plain(f) && f.has_video() && f.has_audio())
         .max_by(|a, b| a.height.cmp(&b.height));
+    let hls = if muxed.is_none() && (video.is_none() || audio.is_none()) {
+        r.formats
+            .iter()
+            .filter(|f| f.protocol.starts_with("m3u8"))
+            .max_by(|a, b| a.height.cmp(&b.height))
+            .and_then(|f| f.manifest_url.as_deref().or(Some(f.url.as_str())))
+    } else {
+        None
+    };
     Choice { video, audio, muxed, hls, heights }
 }
 
@@ -230,11 +233,30 @@ mod tests {
     }
 
     #[test]
+    fn streams_that_just_ended_use_hls() {
+        let mut hls = f("270", Some(1080), Some("avc1"), None, "mp4", 5000.0);
+        hls.protocol = "m3u8_native".into();
+        hls.manifest_url = Some("https://manifest/master.m3u8".into());
+        let mut pieces = f("137", Some(1080), Some("avc1"), None, "mp4", 4000.0);
+        pieces.protocol = "http_dash_segments".into();
+        let r = resolved(vec![pieces, hls]);
+        let c = choose(&r, 1080);
+        assert_eq!(c.hls, Some("https://manifest/master.m3u8"));
+        assert!(c.video.is_none() && c.muxed.is_none() && c.heights.is_empty());
+        assert!(LoadArgs::new("abc", &r, &c).playable());
+    }
+
+    #[test]
     fn live_streams_use_hls() {
         let mut hls = f("95", Some(720), Some("avc1"), Some("mp4a"), "mp4", 2000.0);
         hls.protocol = "m3u8_native".into();
         hls.manifest_url = Some("https://manifest/master.m3u8".into());
-        let mut r = resolved(vec![hls]);
+        // With `formats=incomplete`, yt-dlp lists the pieces of a live stream too.
+        let mut r = resolved(vec![
+            f("137", Some(1080), Some("avc1"), None, "mp4", 4000.0),
+            f("140", None, None, Some("mp4a.40.2"), "m4a", 129.0),
+            hls,
+        ]);
         r.live = true;
         let c = choose(&r, 1080);
         assert_eq!(c.hls, Some("https://manifest/master.m3u8"));

@@ -182,7 +182,8 @@ pub async fn play(
             "This video has no file the desktop player can play. It works in the phone app.".into()
         });
     }
-    args.start = start;
+    // A running stream has no fixed place to go on from.
+    args.start = if resolved.live { 0.0 } else { start };
     args.title = video.title.clone();
     args.channel = video.channel.clone();
     args.artwork = video.thumbnail.clone();

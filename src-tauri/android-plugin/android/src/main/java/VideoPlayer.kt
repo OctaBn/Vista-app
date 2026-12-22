@@ -429,7 +429,7 @@ object VideoPlayer {
             LongArray(segments.size) { (segments[it].start * 1000).toLong() },
             BooleanArray(segments.size),
         )
-        if (args.start > 0.0 && args.hlsUrl == null) {
+        if (args.start > 0.0) {
             p.setMediaSource(source, (args.start * 1000).toLong())
         } else {
             p.setMediaSource(source)

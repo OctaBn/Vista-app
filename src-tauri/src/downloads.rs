@@ -581,6 +581,7 @@ async fn download_streams(app: &AppHandle, item: &db::Download) -> Result<(), St
     let parts = match (choice.video, choice.audio, choice.muxed) {
         (Some(v), Some(a), _) if cfg!(not(desktop)) => vec![(v, "video"), (a, "audio")],
         (_, _, Some(m)) => vec![(m, "both")],
+        _ if choice.hls.is_some() => return Err("This live stream just ended. Try again once YouTube has processed it.".into()),
         _ => return Err("No stream of this video can be downloaded.".into()),
     };
     let total: u64 = parts.iter().try_fold(0u64, |acc, (f, _)| f.size.map(|s| acc + s)).unwrap_or(0);

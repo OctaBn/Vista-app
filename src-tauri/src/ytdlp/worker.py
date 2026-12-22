@@ -65,6 +65,16 @@ def main():
         def error(self, msg):
             self.lines.append(msg)
 
+    class Downloader(yt_dlp.YoutubeDL):
+        def evaluate_outtmpl(self, outtmpl, info_dict, *args, **kwargs):
+            # The app plays a stream that just ended from its playlist. The list of
+            # its pieces is megabytes long and takes a while to put together.
+            formats = info_dict.get('formats')
+            if formats:
+                info_dict = dict(info_dict, formats=[
+                    {k: v for k, v in f.items() if k != 'fragments'} for f in formats])
+            return super().evaluate_outtmpl(outtmpl, info_dict, *args, **kwargs)
+
     def reply(msg):
         with lock:
             replies.write(json.dumps(msg) + '\n')
@@ -89,7 +99,7 @@ def main():
                 if idle:
                     ydl, uses = idle.pop()
             if ydl is None:
-                ydl = yt_dlp.YoutubeDL(dict(parsed.ydl_opts, logger=log))
+                ydl = Downloader(dict(parsed.ydl_opts, logger=log))
             ydl.params['logger'] = log
             ydl._out_files.out = out
             ydl._download_retcode = 0
